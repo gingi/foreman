@@ -16,33 +16,12 @@ from foreman.config import load_config, load_task
 
 FAKE = str(PACKAGE_ROOT / "tests" / "fake_agent.py")
 MODES = ("good", "wrong", "crash", "hang-once", "approve", "reject", "ramble", "tamper", "bg-tamper", "dumpenv",
-         "shadow")
+         "shadow", "hijack", "commondir")
 PASSTHROUGH = ["FAKE_AGENT_LOG", "FAKE_HANG_MARKER", "FAKE_REVIEW_OK"]
-CHECK = 'python3 -c "import calc; assert calc.add(2, 3) == 5, calc.add(2, 3)"'
 
 
 def git(repo, *args):
     return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout.strip()
-
-
-@pytest.fixture
-def env(tmp_path, monkeypatch):
-    """A repo with a bug in calc.add, a task for it, and a log of fake agent invocations."""
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    (repo / "calc.py").write_text("def add(a, b):\n    return a - b\n")
-    git(repo, "init", "-q", "-b", "main")
-    git(repo, "config", "user.name", "Test")
-    git(repo, "config", "user.email", "test@example.com")
-    git(repo, "add", "-A")
-    git(repo, "commit", "-q", "-m", "initial")
-    task = tmp_path / "task.toml"
-    task.write_text(f'id = "fix-add"\nrepo = "repo"\ngoal = "Make add() return the sum."\ncheck = {json.dumps(CHECK)}\n')
-    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
-    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
-    monkeypatch.setenv("FAKE_AGENT_LOG", str(tmp_path / "agent.log"))
-    monkeypatch.setenv("FAKE_HANG_MARKER", str(tmp_path / "hang.marker"))
-    return tmp_path, repo, task
 
 
 def config(tmp_path, implement, review="approve", lease_s=60):
@@ -300,6 +279,34 @@ def test_tampered_worktree_git_link_is_an_agent_error(env):
     _, _, (attempt,) = only_run(repo)
     assert attempt["state"] == "agent_error" and attempt["commit_sha"] is None
     assert "tampered" in attempt["failure"]
+
+
+def test_symbolic_refs_written_by_the_agent_cannot_make_foreman_move_main(env):
+    tmp_path, repo, task = env
+    main_before = git(repo, "rev-parse", "main")
+    assert main(["run", str(task), "--config", config(tmp_path, ["hijack"])]) == 0
+    state, run, (attempt,) = only_run(repo)
+    assert git(repo, "rev-parse", "main") == main_before
+    assert git(repo, "rev-parse", attempt["branch"]) == attempt["commit_sha"]  # the ref itself was replaced
+    assert git(repo, "rev-parse", f"{attempt['commit_sha']}^") == run["base_sha"]
+    assert "a + b" in git(repo, "show", f"{attempt['commit_sha']}:calc.py")
+    admin = Path(git(Path(attempt["worktree"]), "rev-parse", "--absolute-git-dir"))
+    assert (admin / "HEAD").read_text() == f"ref: refs/heads/{attempt['branch']}\n"  # reset for the check
+    assert git(Path(attempt["worktree"]), "status", "--porcelain", "--untracked-files=no") == ""
+    prompt = (state.run_dir(run["id"]) / "1" / "prompt.md").read_text()
+    assert "Do not commit or push" in prompt and "detached HEAD" not in prompt  # not sandboxed
+
+
+def test_repointed_admin_dir_is_an_agent_error(env):
+    tmp_path, repo, task = env
+    assert main(["run", str(task), "--config", config(tmp_path, ["commondir"])]) == 1
+    _, _, (attempt,) = only_run(repo)
+    assert attempt["state"] == "agent_error" and attempt["commit_sha"] is None
+    assert "commondir or gitdir" in attempt["failure"]
+    # The agent-controlled worktree and its admin dir are gone, and git no longer lists it.
+    assert not Path(attempt["worktree"]).exists()
+    assert not (repo / ".git" / "worktrees" / Path(attempt["worktree"]).name).exists()
+    assert attempt["worktree"] not in git(repo, "worktree", "list")
 
 
 def test_agent_and_check_get_only_allowlisted_and_passthrough_env(env, monkeypatch):

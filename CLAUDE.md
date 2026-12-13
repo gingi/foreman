@@ -21,6 +21,15 @@ python3 evals/guard_redteam.py
 # 1 accepted false positive. Compare against evals/reports/2026-12-13-guard/, not the exit code.
 python3 evals/guard_redteam.py --corpus evals/guard_corpus_independent.jsonl
 
+# OS sandbox escape test (Linux; needs bwrap and user namespaces; no model).
+# Runs real escape attempts inside the bwrap wrapper and checks effects on disk; exit 0 if all
+# 33 cases match (26 escapes blocked, 5 benign actions work, 2 known holes allowed).
+# --control runs the same cases WITHOUT the sandbox to prove each check detects its effect; the
+# escapes really happen (host writes, systemd-run, WSL interop), so use it only on a throwaway
+# setup. Add a case for any sandbox or gitutil change. These self-written cases are regression
+# tests, not proof of strength: an independent reviewer broke the first version that passed them.
+python3 evals/sandbox_escape.py
+
 # Model eval (costs money; needs a gateway in ANTHROPIC_* or ~/.claude/settings.json env)
 python3 -m foreman eval evals/tasks --config evals/configs/haiku-only.toml --repeat 3 --jobs 4
 ```
@@ -50,6 +59,7 @@ python3 -m foreman eval evals/tasks --config evals/configs/haiku-only.toml --rep
 ## Git
 
 - Commit tested milestones locally with the author's noreply identity.
-- Never push, add a remote, or publish without the owner's explicit approval.
+- The repository is public. Never push without the owner's explicit approval, and never commit
+  home paths, host names, or credentials (including in `evals/reports/`).
 - `evals/results/` is gitignored scratch output. Results worth keeping go in
   `evals/reports/<date>-<name>/` (tracked) and are summarized in `docs/results.md`.

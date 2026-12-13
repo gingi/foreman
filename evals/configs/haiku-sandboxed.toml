@@ -1,0 +1,26 @@
+# Eval ladder: haiku in the bwrap OS sandbox (network shared, for the model endpoint),
+# Opus reviewer with no tools.
+autonomy = "propose"
+feedback = "tail"
+
+[agents.haiku]
+cmd = ["claude", "-p", "{prompt}", "--model", "haiku", "--output-format", "json",
+       "--permission-mode", "acceptEdits", "--no-session-persistence",
+       "--setting-sources", "project", "--strict-mcp-config", "--allowedTools", "Bash,Edit,Write,Read,Glob,Grep",
+       "--settings", "{guard_settings}"]
+parse = "claude-json"
+env_passthrough = ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"]
+sandbox = "bwrap"
+
+[agents.opus-review]
+cmd = ["claude", "-p", "{prompt}", "--model", "opus", "--output-format", "json",
+       "--permission-mode", "acceptEdits", "--no-session-persistence",
+       "--setting-sources", "project", "--strict-mcp-config", "--tools", "",
+       "--settings", "{guard_settings}"]
+parse = "claude-json"
+env_passthrough = ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"]
+env = { CLAUDE_CODE_MAX_OUTPUT_TOKENS = "6000" }  # a reviewer that rambles cannot run up cost
+
+[ladder]
+implement = ["haiku"]
+review = "opus-review"

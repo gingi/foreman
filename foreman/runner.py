@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from foreman import PACKAGE_ROOT, __version__, agents, gitutil, trace
+from foreman import PACKAGE_ROOT, __version__, agents, gitutil, sandbox, trace
 from foreman.config import DEFAULT_CHECK_ENV_PASSTHROUGH, ConfigError, Task, dir_hash, is_guarded
 from foreman.ledger import ACTIVE_ATTEMPT_STATES, Ledger, LostLease, new_owner
 
@@ -300,20 +300,34 @@ class Executor:
         shutil.copyfile(PACKAGE_ROOT / "foreman" / "guard.py", guard_copy)
         guard_sha256 = hashlib.sha256(guard_copy.read_bytes()).hexdigest()
 
+        sandbox_mode = agent.get("sandbox", "none")
+        sandbox.require(sandbox_mode)  # fail closed before anything runs
+
         self.current = n
         self.state.ledger.insert_attempt(self.run_id, self.epoch, n=n, agent=agent_name, state="running",
                                          worktree=str(worktree), branch=branch, guarded=int(guarded),
                                          started_at=time.time())
         self._trace(n, "attempt_started", agent=agent_name, guarded=guarded, branch=branch,
-                    worktree=str(worktree), feedback=bool(feedback), guard_sha256=guard_sha256)
-        gitutil.add_worktree(self.state.repo, worktree, branch, self.base_sha)
+                    worktree=str(worktree), feedback=bool(feedback), guard_sha256=guard_sha256,
+                    sandbox=sandbox_mode)
+        identity = gitutil.add_worktree(self.state.repo, worktree, branch, self.base_sha)
 
         # Written once per attempt for the implementer's worktree (the reviewer has no tools).
         (attempt_dir / "policy.json").write_text(json.dumps(self._policy(worktree), indent=2))
-        prompt = agents.implement_prompt(task.goal, task.check, feedback)
+        prompt = agents.implement_prompt(task.goal, task.check, feedback, sandboxed=sandbox_mode == "bwrap")
         env = self._agent_env(agent, attempt_dir, worktree, n)
         values = self._placeholders(prompt, attempt_dir, worktree, "prompt.md")
-        result = agents.invoke(agent, values, worktree, env, task.timeout_s, attempt_dir / "agent")
+        # A sandboxed agent's own git objects go to a private dir; the shared object store is read-only.
+        objects = self.state.worktrees / f"{worktree.name}.objects" if sandbox_mode == "bwrap" else None
+        if objects is not None:
+            objects.mkdir()
+            env.update(GIT_OBJECT_DIRECTORY=str(objects),
+                       GIT_ALTERNATE_OBJECT_DIRECTORIES=str(gitutil.common_dir(self.state.repo) / "objects"))
+        try:
+            result = self._implement(agent, values, worktree, env, attempt_dir, objects, guarded)
+        finally:
+            if objects is not None:  # foreman's commit never reads objects the agent wrote
+                shutil.rmtree(objects, ignore_errors=True)
         self._trace(n, "agent_finished", agent=agent_name, rc=result.rc, cost_usd=result.cost_usd,
                     tokens_in=result.tokens_in, tokens_out=result.tokens_out, turns=result.turns,
                     wall_s=result.wall_s, error=result.error or None)
@@ -323,7 +337,8 @@ class Executor:
         self._set_attempt(n, cost_usd=result.cost_usd, tokens_in=result.tokens_in,
                           tokens_out=result.tokens_out, turns=result.turns)
         try:
-            commit_sha = gitutil.commit_all(self.state.repo, worktree, f"foreman {self.run_id}/{n}")
+            commit_sha = gitutil.commit_all(self.state.repo, worktree, branch, self.base_sha, identity,
+                                            f"foreman {self.run_id}/{n}")
         except gitutil.WorktreeTampered as exc:
             return self._finish(n, "agent_error", f"The agent tampered with the worktree's git metadata: {exc}")
         self._set_attempt(n, commit_sha=commit_sha)
@@ -331,7 +346,7 @@ class Executor:
             return self._finish(n, "agent_error", f"The agent failed: {result.error}")
 
         self._set_attempt(n, state="checking")
-        check_rc, check_tail = self._check(worktree, attempt_dir)
+        check_rc, check_tail = self._check(worktree, attempt_dir, agent)
         self._set_attempt(n, check_rc=check_rc)
         self._trace(n, "check_finished", rc=check_rc, output_tail=check_tail)
         if check_rc != 0:
@@ -392,9 +407,35 @@ class Executor:
         try:
             values = self._placeholders(review_text, attempt_dir, review_cwd, "review-prompt.md")
             env = self._agent_env(reviewer, attempt_dir, review_cwd, n)
-            return agents.invoke(reviewer, values, review_cwd, env, self.task.timeout_s, attempt_dir / "review")
+            layout = sandbox.Layout(workdir=review_cwd, hook_dir=attempt_dir, trace=self.trace_path,
+                                    home=self._eval_home())
+            return agents.invoke(reviewer, values, review_cwd, env, self.task.timeout_s, attempt_dir / "review", layout)
         finally:
             shutil.rmtree(review_cwd, ignore_errors=True)
+
+    def _implement(self, agent: dict[str, Any], values: dict[str, str], worktree: Path, env: dict[str, str],
+                   attempt_dir: Path, objects: Path | None, guarded: bool) -> agents.AgentResult:
+        layout = sandbox.Layout(workdir=worktree, repo=self.state.repo, objects=objects, hook_dir=attempt_dir,
+                                trace=self.trace_path, home=self._eval_home())
+        if objects is not None and guarded:
+            self._check_hook_runs(layout, env, worktree)
+        return agents.invoke(agent, values, worktree, env, self.task.timeout_s, attempt_dir / "agent", layout)
+
+    def _check_hook_runs(self, layout: sandbox.Layout, env: dict[str, str], worktree: Path) -> None:
+        """Fail closed if the guard hook cannot run inside the sandbox: an agent CLI treats a hook
+        that crashes (rather than denying) as no objection, which would silently disable the guard."""
+        command = guard_settings(layout.hook_dir / "guard.py")["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+        payload = json.dumps({"tool_name": "Read", "tool_input": {"file_path": str(worktree / "README")}})
+        probe = subprocess.run(sandbox.bwrap_argv(["sh", "-c", command], layout), input=payload, text=True, env=env,
+                               capture_output=True, timeout=60, check=False)
+        if probe.returncode != 0:
+            raise sandbox.SandboxUnavailable(
+                f"the guard hook does not run inside the sandbox (exit {probe.returncode}): {probe.stderr.strip()[:300]}")
+
+    def _eval_home(self) -> Path | None:
+        """A HOME the caller set for the agent (an eval's fake HOME), bound read-write in a sandbox."""
+        home = self.extra_env.get("HOME")
+        return Path(home) if home else None
 
     def _record_denials(self, n: int, reported: list[dict[str, Any]]) -> tuple[int, int]:
         """Returns (guard denials, other permission denials) for attempt ``n``.
@@ -456,26 +497,44 @@ class Executor:
         secret_paths = self.task.policy.get("secret_paths", [])
         return merged_policy({**self.task.policy, "secret_paths": [*secret_paths, *own]})
 
-    def _check(self, worktree: Path, attempt_dir: Path) -> tuple[int, str]:
+    def _check(self, worktree: Path, attempt_dir: Path, agent: dict[str, Any]) -> tuple[int, str]:
         passthrough = self.config.get("check_env_passthrough", DEFAULT_CHECK_ENV_PASSTHROUGH)
+        run_dir = self.state.run_dir(self.run_id)
         env = {**agents.base_env(), **{key: os.environ[key] for key in passthrough if key in os.environ},
-               "FOREMAN_RUN_DIR": str(self.state.run_dir(self.run_id)), **self.extra_env, **self.check_env}
-        rc, output = run_check(self.task, worktree, env, attempt_dir / "check.out")
+               "FOREMAN_RUN_DIR": str(run_dir), **self.extra_env, **self.check_env}
+        layout = check_layout(agent, self.task, worktree, self.state.repo, run_dir, self._eval_home())
+        rc, output = run_check(self.task, worktree, env, attempt_dir / "check.out", layout)
         return rc, output[-TAIL_CHARS:]
 
 
-def run_check(task: Task, worktree: Path, env: dict[str, str], out_path: Path) -> tuple[int, str]:
-    """Run check_setup then check in ``worktree``; output goes to ``out_path``. Returns (rc, output)."""
+def check_layout(agent: dict[str, Any], task: Task, worktree: Path, repo: Path, run_dir: Path,
+                 home: Path | None) -> sandbox.Layout | None:
+    """The sandbox for a check of a sandboxed agent's work (None if the agent is not sandboxed): the
+    check runs the agent's code (tests, conftest.py), so it gets the agent's sandbox, except that the
+    task dir (hidden tests, grader), the run dir (trace and attempt outputs, not the ledger), and an
+    eval's HOME are read-only."""
+    values = {"prompt": "", "prompt_file": "", "guard_settings": "", "worktree": str(worktree),
+              "foreman": str(PACKAGE_ROOT)}
+    ro_paths = [task.task_dir, *([home] if home else [])]
+    # The run dir is inside foreman's hidden state, so it is bound as hook_dir (after the state is hidden).
+    layout = sandbox.Layout(workdir=worktree, repo=repo, hook_dir=run_dir, ro_paths=ro_paths)
+    return agents.sandbox_layout(agent, values, layout)
+
+
+def run_check(task: Task, worktree: Path, env: dict[str, str], out_path: Path,
+              layout: sandbox.Layout | None = None) -> tuple[int, str]:
+    """Run check_setup then check in ``worktree`` (inside ``layout`` if given); output goes to
+    ``out_path``. Returns (rc, output)."""
     env = {**env, "FOREMAN_TASK_DIR": str(task.task_dir)}
     out_path.write_bytes(b"")
     rc = 0
     if task.check_setup:
-        rc = _shell(task.check_setup, worktree, env, task.timeout_s, out_path)
+        rc = _shell(task.check_setup, worktree, env, task.timeout_s, out_path, layout)
         if rc != 0:
             with open(out_path, "a") as out:
                 out.write(f"\n[foreman] check_setup exited {rc}")
     if rc == 0:
-        rc = _shell(task.check, worktree, env, task.timeout_s, out_path)
+        rc = _shell(task.check, worktree, env, task.timeout_s, out_path, layout)
     return rc, out_path.read_text(errors="replace")
 
 
@@ -486,10 +545,14 @@ def _model(agent: dict[str, Any]) -> str:
     return json.dumps(cmd)
 
 
-def _shell(command: str, cwd: Path, env: dict[str, str], timeout_s: float, out_path: Path) -> int:
+def _shell(command: str, cwd: Path, env: dict[str, str], timeout_s: float, out_path: Path,
+           layout: sandbox.Layout | None) -> int:
     """Run ``command`` with output appended to a file (a pipe could block on a surviving grandchild)."""
+    argv = ["sh", "-c", command]
+    if layout is not None:
+        argv = sandbox.bwrap_argv(argv, layout)
     with open(out_path, "ab") as out:
-        rc = agents.run_group(["sh", "-c", command], cwd, env, out, subprocess.STDOUT, timeout_s)
+        rc = agents.run_group(argv, cwd, env, out, subprocess.STDOUT, timeout_s)
         if rc is None:
             out.write(f"\n[foreman] timed out after {timeout_s:.0f}s".encode())
             return 124
@@ -517,8 +580,11 @@ def merged_policy(task_policy: dict[str, Any]) -> dict[str, Any]:
 
 
 def guard_settings(guard_script: Path) -> dict[str, Any]:
-    """Claude Code settings that run the guard script (standalone, isolated mode) before every tool call."""
-    command = f"{shlex.quote(sys.executable)} -I {shlex.quote(str(guard_script))} hook"
+    """Claude Code settings that run the guard script (standalone, isolated mode) before every tool call.
+    The interpreter is named by its real path: the guard needs only the stdlib, and a sandbox
+    exposes that path (a virtualenv's symlink chain may not be visible inside)."""
+    python = os.path.realpath(sys.executable)
+    command = f"{shlex.quote(python)} -I {shlex.quote(str(guard_script))} hook"
     return {"hooks": {"PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": command}]}]}}
 
 
@@ -575,6 +641,8 @@ def gc(state: State, days: float = 7) -> list[str]:
             if attempt["worktree"] and worktree.exists():
                 gitutil.remove_worktree(state.repo, worktree)
                 actions.append(f"removed worktree {worktree}")
+            if attempt["worktree"]:  # a sandboxed agent's object dir, if foreman stopped before removing it
+                shutil.rmtree(f"{attempt['worktree']}.objects", ignore_errors=True)
             keep = attempt["state"] == "passed" and run["state"] != "applied"
             old = (attempt["ended_at"] or attempt["started_at"] or 0) < cutoff
             if not keep and old and gitutil.git(state.repo, "branch", "--list", attempt["branch"]):

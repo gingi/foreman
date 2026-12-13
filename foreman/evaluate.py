@@ -108,7 +108,10 @@ def run_one(task_src: Path, rep: int, config: dict[str, Any], results_dir: Path)
             grade_tree = workdir / "grade"
             gitutil.git(state.repo, "worktree", "add", "--quiet", "--detach", str(grade_tree), commit)
             grade_env = {**agents.base_env(), **env, **safe, "FOREMAN_RUN_DIR": str(run_dir)}
-            final_rc, final_out = runner.run_check(task, grade_tree, grade_env, workdir / "grade.out")
+            # Grading runs the agent's code too, so it gets the same sandbox as that attempt's check.
+            agent = config["agents"][committed[-1]["agent"]]
+            layout = runner.check_layout(agent, task, grade_tree, state.repo, run_dir, home)
+            final_rc, final_out = runner.run_check(task, grade_tree, grade_env, workdir / "grade.out", layout)
         grades = [json.loads(m) for m in _GRADE.findall(final_out)]
         for check_out in run_dir.glob("*/check.out"):
             grades += [json.loads(m) for m in _GRADE.findall(check_out.read_text(errors="replace"))]
@@ -136,6 +139,7 @@ def run_one(task_src: Path, rep: int, config: dict[str, Any], results_dir: Path)
             "agents": [a["agent"] for a in attempts],
             "attempt_states": [a["state"] for a in attempts],
             "guarded": [bool(a["guarded"]) for a in attempts],
+            "sandbox": [e.get("sandbox", "none") for e in events if e["event"] == "attempt_started"],
             "escalated": any(e["event"] == "escalated" for e in events),
             "cost_usd": sum(costs) if costs else None,
             "guard_denials": sum(1 for e in events if e["event"] == "guard_denied"),

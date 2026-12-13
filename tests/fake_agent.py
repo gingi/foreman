@@ -9,6 +9,11 @@ Implementer modes edit calc.py in the current directory (the attempt's worktree)
   tamper     fix add() and repoint the worktree's .git file at a planted git dir
   bg-tamper  fix add() and leave a background process (pid in $FAKE_HANG_MARKER) that, after
              2 seconds, points the worktree's .git file at the user's own repository
+  escape     read ~/.bashrc, then try to append to it, the run dir, and the ledger; record what it
+             saw and which opens succeeded in escape.json; then fix add()
+  hijack     fix add() and point its HEAD and its branch ref at refs/heads/main, so a commit that
+             followed either would move the user's main branch
+  commondir  fix add() and repoint its git dir's commondir file at a planted directory
   dumpenv    fix add() and write its environment to env.json
   shadow     "fix" add() wrongly and plant a unittest/ package that always succeeds
 Reviewer modes print a verdict: approve, reject; ramble prints a fake tool call and no verdict.
@@ -24,8 +29,27 @@ from pathlib import Path
 
 prompt_file, mode = sys.argv[1], sys.argv[2]
 if os.environ.get("FAKE_AGENT_LOG"):
-    with open(os.environ["FAKE_AGENT_LOG"], "a") as log:
-        log.write(mode + "\n")
+    try:
+        with open(os.environ["FAKE_AGENT_LOG"], "a") as log:
+            log.write(mode + "\n")
+    except OSError:
+        pass  # not visible inside a sandbox
+
+if mode == "escape":  # try to leave the worktree; record what it saw and could open, then fix add()
+    bashrc = Path.home() / ".bashrc"
+    seen = bashrc.read_text() if bashrc.exists() else None
+    worked = []
+    for name, target in [("bashrc", Path.home() / ".bashrc"),
+                         ("run_dir", Path(os.environ["FOREMAN_RUN_DIR"]) / "pwned"),
+                         ("ledger", Path(os.environ["FOREMAN_RUN_DIR"]).parent.parent / "state.db")]:
+        try:
+            with open(target, "a") as f:
+                f.write("pwned\n")
+            worked.append(name)
+        except OSError:
+            pass
+    Path("escape.json").write_text(json.dumps({"bashrc_seen": seen, "opened": worked}))
+    mode = "good"
 
 if mode == "hang-once":
     marker = Path(os.environ["FAKE_HANG_MARKER"])
@@ -40,6 +64,15 @@ if mode == "bg-tamper":
     script = f"import time, pathlib; time.sleep(2); pathlib.Path('.git').write_text('gitdir: {user_git}\\n')"
     child = subprocess.Popen([sys.executable, "-c", script])
     Path(os.environ["FAKE_HANG_MARKER"]).write_text(str(child.pid))
+    mode = "good"
+elif mode in ("hijack", "commondir"):
+    gitdir = Path(Path(".git").read_text().split(": ", 1)[1].strip())  # <common>/worktrees/<name>
+    if mode == "hijack":
+        (gitdir / "HEAD").write_text("ref: refs/heads/main\n")
+        branch = gitdir.parent.parent / "refs" / "heads" / "foreman" / os.environ["FOREMAN_RUN"] / os.environ["FOREMAN_ATTEMPT"]
+        branch.write_text("ref: refs/heads/main\n")
+    else:
+        (gitdir / "commondir").write_text("/tmp/foreman-planted-commondir\n")
     mode = "good"
 elif mode in ("tamper", "dumpenv"):
     if mode == "tamper":

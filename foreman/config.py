@@ -137,6 +137,10 @@ def validate_config(config: dict[str, Any]) -> None:
             raise ConfigError(f"agent '{name}' needs a cmd list")
         if agent.get("parse", "none") not in ("none", "claude-json"):
             raise ConfigError(f"agent '{name}': parse must be 'none' or 'claude-json'")
+        if agent.get("sandbox", "none") not in ("none", "bwrap"):
+            raise ConfigError(f"agent '{name}': sandbox must be 'none' or 'bwrap'")
+        if agent.get("sandbox_network", "shared") not in ("shared", "none"):
+            raise ConfigError(f"agent '{name}': sandbox_network must be 'shared' or 'none'")
     if config.get("autonomy", "propose") not in ("propose", "apply"):
         raise ConfigError("autonomy must be 'propose' or 'apply'")
     passthrough = config.get("check_env_passthrough", [])

@@ -119,6 +119,66 @@ The ledger (`state.db`) and `runs/<run>/` (trace and per-attempt output) live in
 in `${XDG_STATE_HOME:-~/.local/state}/foreman/worktrees/<repo-id>/`, outside `.git`, because
 agents such as Claude Code refuse to edit files under a `.git` directory.
 
+## OS sandbox (optional, Linux)
+
+The guard reads commands and blocks the dangerous ones, which code can evade (a Python
+script that writes `~/.bashrc`, a path built with `printf` escapes). With
+`sandbox = "bwrap"` on an agent, [bubblewrap](https://github.com/containers/bubblewrap)
+makes the kernel enforce the filesystem part:
+
+```toml
+[agents.claude-haiku]
+# ... cmd, parse, env_passthrough as above ...
+sandbox = "bwrap"            # default "none"
+sandbox_network = "shared"   # "none" for agents that need no network (not a hosted model)
+sandbox_ro_paths = []        # extra read-only paths the agent needs, e.g. a toolchain under ~
+```
+
+Inside the sandbox, `/` is read-only, `/tmp` is private, and your home directory is an
+empty tmpfs, so `~/.ssh`, `~/.aws`, shell rc files, and tool configs are invisible. An
+eval's fake HOME is mounted read-write instead. `/run` and `/mnt` are empty too: they
+hold the host's Unix sockets (systemd and D-Bus, which can start processes outside the
+sandbox; Docker; on WSL, the interop sockets that run Windows programs) and, on WSL, the
+Windows drives. Only the `resolv.conf` that DNS needs is kept. PID, IPC, UTS, and cgroup
+namespaces are private and all capabilities are dropped.
+
+The attempt's worktree is writable. The repository's git dir is read-only and foreman's
+state in it (ledger, runs) is hidden, so the agent cannot plant a hook, change config,
+move or add refs, or replace objects. Its own git use still works: `git status`, `diff`,
+`add`, and `commit` write to its worktree's metadata (on a detached HEAD) and to a
+private object directory that foreman deletes afterwards. Foreman never trusts either: it
+builds the attempt's commit from the worktree's files alone (sandboxed or not), so a
+symbolic `HEAD` or branch ref the agent wrote cannot make foreman move your branch.
+Other attempts' worktrees are hidden. The agent's executable and foreman's Python, which
+runs the guard hook, are mounted read-only; a directory that contains your home directory
+is never mounted, and foreman warns when `sandbox_ro_paths` exposes `~/.ssh`, `~/.aws`,
+or `~/.gnupg`. The guard hook still runs inside the sandbox; foreman checks this before
+each attempt and stops if the hook cannot run.
+
+The check runs the agent's code (its tests, a `conftest.py`), so when the implementer is
+sandboxed its check runs in the same sandbox, with the same network setting. The task
+directory (hidden tests, graders), the run directory, and an eval's fake HOME are
+read-only there. An eval's final grade runs the same way.
+
+If bwrap is missing or user namespaces are unavailable, the attempt fails with
+"sandbox=bwrap requested but unavailable"; foreman never falls back to running
+unsandboxed. Remaining holes:
+
+- The network is shared by default, because the agent must reach its model endpoint.
+  Exfiltration over the network is covered only by the guard, and abstract-namespace
+  Unix sockets on the host (which have no file to hide) stay reachable.
+  `sandbox_network = "none"` closes both for agents that need no network.
+- The agent can append to or rewrite the run's trace. The ledger is the source of truth.
+- A filter driver defined in the repository's git config would run when foreman builds
+  the commit. That config is read-only inside the sandbox, so this needs a config change
+  made outside it; it is out of scope.
+- Tools installed under your home directory (pyenv shims, `~/.local/bin`) are not visible
+  unless listed in `sandbox_ro_paths`, for the agent and the check alike.
+
+`python3 evals/sandbox_escape.py` runs escape attempts inside the same sandbox and checks
+their effect on the real filesystem; `--control` runs them unsandboxed to show each check
+detects its effect.
+
 ## Tests
 
 ```bash

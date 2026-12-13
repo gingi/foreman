@@ -35,8 +35,8 @@ moved. The ledger and run files stay in the git common dir, where agents should 
 - Isolation is file-level only. The agent still has the user's home directory, network,
   environment, and processes; refs are shared with the user's repository.
 - Disk grows with attempts; `foreman gc` removes finished worktrees and old branches.
-- Containers can be added later by wrapping the agent command template; the worktree becomes the
-  container's only writable mount.
+- The opt-in bubblewrap sandbox (ADR 0009) wraps the agent command, as planned. It makes the
+  worktree the main writable mount and hides the home directory and other attempts.
 
 ## Alternatives considered
 

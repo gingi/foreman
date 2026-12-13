@@ -13,7 +13,7 @@ The agent runs with the user's account on a machine with secrets and network acc
 reading repository text anyone could write: the lethal trifecta. OWASP LLM01 and LLM06 call for
 least privilege, mediation outside the model, and human approval for high-impact actions
 ([research §3](../research.md#prompt-injection-defense)). An OS sandbox is the real boundary but
-is out of scope for the standard-library core (ADR 0004). Claude Code offers a PreToolUse hook:
+was out of scope for the standard-library core (ADR 0004); it is now opt-in (ADR 0009). Claude Code offers a PreToolUse hook:
 exit code 2 blocks the call and returns a reason to the model; other non-zero codes do not block.
 
 ## Decision
@@ -67,4 +67,6 @@ not wire `{guard_settings}` are recorded as unguarded.
 - **Rely on the model to refuse.** Not a control; also unmeasurable (ADR 0008).
 - **Allowlist instead of denylist for Bash.** Safer, but agents need to run arbitrary test and
   build commands; an allowlist that permits `python` permits everything.
-- **OS sandbox now.** The right boundary, deferred for dependency and portability reasons.
+- **OS sandbox instead of a guard.** The right filesystem boundary, now available opt-in through
+  bubblewrap (ADR 0009). The guard stays as the second layer and the only control on egress
+  while the sandbox shares the network.

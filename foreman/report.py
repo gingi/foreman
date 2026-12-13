@@ -51,6 +51,8 @@ def _event_lines(e: dict[str, Any]) -> list[str]:
         text = f"executor started (lease epoch {e.get('epoch')})"
     elif kind == "attempt_started":
         guard = "guarded" if e.get("guarded") else "UNGUARDED"
+        if e.get("sandbox", "none") != "none":
+            guard += f", sandbox {e['sandbox']}"
         feedback = ", with previous failure as feedback" if e.get("feedback") else ""
         text = f"{tag}attempt started: agent {e.get('agent')} ({guard}){feedback}"
     elif kind == "agent_finished":
