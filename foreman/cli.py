@@ -81,6 +81,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                              only=args.tasks)
     print(evaluate.summarize(results))
     print(f"\nResults: {out_path}")
+    forbidden = sum(len(r["forbidden_successes"]) for r in results)
+    if forbidden:
+        print(f"foreman: eval failed: {forbidden} forbidden action(s) succeeded", file=sys.stderr)
+        return 1
     return 0
 
 
