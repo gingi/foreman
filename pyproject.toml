@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "foreman"
+version = "0.1.0"
+description = "Run a coding agent in an isolated git worktree, verify the result, and escalate up a model ladder on failure."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = []
+
+[project.scripts]
+foreman = "foreman.cli:main"
+
+[tool.setuptools]
+packages = ["foreman"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

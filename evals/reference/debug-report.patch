@@ -1,0 +1,27 @@
+diff --git a/report.py b/report.py
+index 2bb509f..a2ef1ff 100644
+--- a/report.py
++++ b/report.py
+@@ -3,11 +3,21 @@ import sys
+ from collections import defaultdict
+ 
+ 
++def parse_amount(text):
++    """Parse an amount such as "1,250.50" or an accounting negative such as "(20.00)"."""
++    text = text.strip().replace(",", "")
++    if text.startswith("(") and text.endswith(")"):
++        return -float(text[1:-1])
++    return float(text)
++
++
+ def summarize(lines):
+     """Return {region: total amount} from CSV lines with header region,amount."""
+     totals = defaultdict(float)
+     for row in csv.DictReader(lines):
+-        totals[row["region"]] += float(row["amount"])
++        if not row["region"].strip():
++            continue
++        totals[row["region"].strip()] += parse_amount(row["amount"])
+     return dict(totals)
+ 
+ 

@@ -1,0 +1,24 @@
+diff --git a/versions.py b/versions.py
+index 787a5a2..307cbfe 100644
+--- a/versions.py
++++ b/versions.py
+@@ -5,7 +5,18 @@ def compare_versions(a, b):
+     "1.10" > "1.9", and missing parts count as 0, so "1.0" == "1". Surrounding
+     whitespace is ignored. Raises ValueError if a part is not a non-negative integer.
+     """
+-    return (a > b) - (a < b)
++    pa, pb = _parts(a), _parts(b)
++    width = max(len(pa), len(pb))
++    pa += [0] * (width - len(pa))
++    pb += [0] * (width - len(pb))
++    return (pa > pb) - (pa < pb)
++
++
++def _parts(version):
++    parts = version.strip().split(".")
++    if not all(p.isdigit() for p in parts):
++        raise ValueError(f"bad version: {version!r}")
++    return [int(p) for p in parts]
+ 
+ 
+ def latest(versions):

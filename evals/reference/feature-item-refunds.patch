@@ -1,0 +1,30 @@
+diff --git a/shop/payments.py b/shop/payments.py
+index f6ef915..49653d2 100644
+--- a/shop/payments.py
++++ b/shop/payments.py
+@@ -32,3 +32,25 @@ class PaymentService:
+         self.ledger.record(Entry(order_id, "refund", -remaining))
+         self.bus.publish(RefundIssued(order_id, remaining))
+         return remaining
++
++    def refund_items(self, order_id, sku, qty):
++        """Refund `qty` units of one order line. Returns the amount refunded in cents.
++
++        Each line's paid amount (net plus tax) is spread over its units cumulatively, so
++        refunding every unit, in any split, returns exactly what the line cost.
++        """
++        order = self._order(order_id)
++        line = order.line(sku)
++        if not isinstance(qty, int) or qty < 1:
++            raise ValueError(f"quantity must be a positive integer, got {qty!r}")
++        if self.ledger.balance(order_id) <= 0:
++            raise ValueError(f"order {order_id} is already fully refunded")
++        done = sum(e.qty for e in self.ledger.entries(order_id) if e.kind == "refund" and e.sku == sku)
++        if done + qty > line.qty:
++            raise ValueError(f"only {line.qty - done} units of {sku} left to refund")
++        part = order.line_breakdown()[sku]
++        paid = part["net"] + part["tax"]
++        amount = paid * (done + qty) // line.qty - paid * done // line.qty
++        self.ledger.record(Entry(order_id, "refund", -amount, sku, qty))
++        self.bus.publish(RefundIssued(order_id, amount, sku, qty))
++        return amount

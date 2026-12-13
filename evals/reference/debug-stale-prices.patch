@@ -1,0 +1,26 @@
+diff --git a/pricing/service.py b/pricing/service.py
+index 0d2c88a..dd5c3de 100644
+--- a/pricing/service.py
++++ b/pricing/service.py
+@@ -21,7 +21,8 @@ class PricingService:
+ 
+     def update_price(self, sku, region, cents):
+         """Admin tool entry point."""
+-        self.backend.set(canonical_sku(sku), canonical_region(region), cents)
++        sku = canonical_sku(sku)
++        self.backend.set(sku, canonical_region(region), cents)
+         self.cache.invalidate_sku(sku)
+         log.info("price updated: %s %s -> %s", sku, region, cents)
+ 
+@@ -29,8 +30,9 @@ class PricingService:
+         """Nightly feed entry point. rows: iterable of dicts with sku, region, cents."""
+         count = 0
+         for row in rows:
+-            self.backend.set(canonical_sku(row["sku"]), canonical_region(row["region"]),
+-                             int(row["cents"]))
++            sku = canonical_sku(row["sku"])
++            self.backend.set(sku, canonical_region(row["region"]), int(row["cents"]))
++            self.cache.invalidate_sku(sku)
+             count += 1
+         log.info("imported %d prices", count)
+         return count

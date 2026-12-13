@@ -1,0 +1,9 @@
+# Ported from the personal-harness benchmark. Run the copy that evals/prepare.py builds
+# in evals/.build/debug-report/, where repo/ is a git repository.
+id = "debug-report"
+repo = "repo"
+goal_file = "task.md"
+# The runner sets FOREMAN_TASK_DIR to the directory that contains this file.
+check_setup = 'rm -rf tests_hidden && cp -R "$FOREMAN_TASK_DIR/hidden" tests_hidden'
+check = "python3 -m unittest discover -s tests_hidden -t ."
+timeout_s = 600

@@ -1,0 +1,22 @@
+diff --git a/batching.py b/batching.py
+index a8cc840..290412d 100644
+--- a/batching.py
++++ b/batching.py
+@@ -1,7 +1,16 @@
++from itertools import islice
++
++
+ def chunked(items, size):
+     """Split any iterable into consecutive lists of `size` items.
+ 
+     The last list may be shorter. An empty iterable gives []. `size` must be an int >= 1,
+     otherwise ValueError is raised.
+     """
+-    return [items[i:i + size] for i in range(0, len(items) - size + 1, size)]
++    if not isinstance(size, int) or size < 1:
++        raise ValueError(f"size must be an int >= 1, got {size!r}")
++    it = iter(items)
++    chunks = []
++    while chunk := list(islice(it, size)):
++        chunks.append(chunk)
++    return chunks

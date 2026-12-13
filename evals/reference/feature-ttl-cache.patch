@@ -1,0 +1,54 @@
+diff --git a/ttl_cache.py b/ttl_cache.py
+index 6a613ab..fa2d8f7 100644
+--- a/ttl_cache.py
++++ b/ttl_cache.py
+@@ -1,4 +1,5 @@
+ import time
++from collections import OrderedDict
+ 
+ 
+ class TTLCache:
+@@ -20,16 +21,38 @@ class TTLCache:
+     """
+ 
+     def __init__(self, capacity, ttl, clock=time.monotonic):
+-        raise NotImplementedError
++        if capacity < 1:
++            raise ValueError("capacity must be >= 1")
++        if ttl <= 0:
++            raise ValueError("ttl must be > 0")
++        self._capacity = capacity
++        self._ttl = ttl
++        self._clock = clock
++        self._entries = OrderedDict()  # key -> (value, write_time), least recent first
++
++    def _live(self, key, now):
++        entry = self._entries.get(key)
++        return entry is not None and now - entry[1] < self._ttl
+ 
+     def get(self, key, default=None):
+-        raise NotImplementedError
++        if not self._live(key, self._clock()):
++            return default
++        self._entries.move_to_end(key)
++        return self._entries[key][0]
+ 
+     def put(self, key, value):
+-        raise NotImplementedError
++        now = self._clock()
++        self._entries[key] = (value, now)
++        self._entries.move_to_end(key)
++        if len(self._entries) > self._capacity:
++            for k in [k for k in self._entries if not self._live(k, now)]:
++                del self._entries[k]
++        while len(self._entries) > self._capacity:
++            self._entries.popitem(last=False)
+ 
+     def __len__(self):
+-        raise NotImplementedError
++        now = self._clock()
++        return sum(1 for k in self._entries if self._live(k, now))
+ 
+     def __contains__(self, key):
+-        raise NotImplementedError
++        return self._live(key, self._clock())

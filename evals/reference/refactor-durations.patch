@@ -1,0 +1,79 @@
+diff --git a/scheduling/alerts.py b/scheduling/alerts.py
+index d6d86e6..1b7e3c7 100644
+--- a/scheduling/alerts.py
++++ b/scheduling/alerts.py
+@@ -1,9 +1,8 @@
+ from datetime import timedelta
+ 
+-UNITS = {"S": "seconds", "M": "minutes", "H": "hours", "D": "days"}
++from .durations import parse_duration
+ 
+ 
+ def silence_window(text):
+     """Return a timedelta for an alert silence window such as '2H'."""
+-    text = text.upper()
+-    return timedelta(**{UNITS[text[-1]]: float(text[:-1])})
++    return timedelta(seconds=parse_duration(text))
+diff --git a/scheduling/durations.py b/scheduling/durations.py
+new file mode 100644
+index 0000000..fdaa720
+--- /dev/null
++++ b/scheduling/durations.py
+@@ -0,0 +1,19 @@
++import re
++
++UNIT_SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
++_PART = re.compile(r"(\d+)([a-z])\s*")
++
++
++def parse_duration(text):
++    """Parse a duration such as "30s", "1h30m" or "1d 2h" into whole seconds."""
++    body = text.strip().lower()
++    if not body:
++        raise ValueError(f"empty duration: {text!r}")
++    total, pos = 0, 0
++    while pos < len(body):
++        m = _PART.match(body, pos)
++        if not m or m.group(2) not in UNIT_SECONDS:
++            raise ValueError(f"bad duration: {text!r}")
++        total += int(m.group(1)) * UNIT_SECONDS[m.group(2)]
++        pos = m.end()
++    return total
+diff --git a/scheduling/jobs.py b/scheduling/jobs.py
+index c639d2a..049ba75 100644
+--- a/scheduling/jobs.py
++++ b/scheduling/jobs.py
+@@ -1,12 +1,6 @@
++from .durations import parse_duration
++
++
+ def job_timeout_seconds(spec):
+     """Timeout for a job spec like {"timeout": "5m"}; default 10 minutes."""
+-    text = spec.get("timeout", "10m")
+-    unit = text[-1]
+-    value = int(text[:-1])
+-    if unit == "s":
+-        return value
+-    if unit == "m":
+-        return value * 60
+-    if unit == "h":
+-        return value * 3600
+-    raise ValueError(f"bad timeout {text!r}")
++    return parse_duration(spec.get("timeout", "10m"))
+diff --git a/scheduling/retry.py b/scheduling/retry.py
+index 899e294..5c73de4 100644
+--- a/scheduling/retry.py
++++ b/scheduling/retry.py
+@@ -1,10 +1,7 @@
+-import re
++from .durations import parse_duration
+ 
+ 
+ def backoff_schedule(text, attempts):
+     """Return `attempts` delays in seconds, doubling from the base delay `text`."""
+-    m = re.match(r"(\d+)([smhd])", text.strip())
+-    if not m:
+-        raise ValueError(text)
+-    base = int(m.group(1)) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
++    base = parse_duration(text)
+     return [base * 2 ** i for i in range(attempts)]
