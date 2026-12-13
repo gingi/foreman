@@ -24,7 +24,7 @@ from foreman import PACKAGE_ROOT, __version__, agents, gitutil, trace
 from foreman.config import DEFAULT_CHECK_ENV_PASSTHROUGH, ConfigError, Task, dir_hash, is_guarded
 from foreman.ledger import ACTIVE_ATTEMPT_STATES, Ledger, LostLease, new_owner
 
-FAILED_ATTEMPT_STATES = ("check_failed", "rejected", "review_error", "agent_error")
+FAILED_ATTEMPT_STATES = ("check_failed", "rejected", "agent_error")
 TERMINAL_RUN_STATES = ("passed", "failed", "applied")
 TAIL_CHARS = 2000
 
@@ -59,7 +59,7 @@ def open_state(path: Path) -> State:
 REDACTED = "<redacted>"
 _SECRET_FLAGS = ("--api-key", "--token", "--key")
 _SECRET_VALUE = re.compile(r"^(sk-|ghp_|xox)")
-_SECRET_KEY = re.compile(r"(^|_)(TOKEN|KEY|SECRET|PASSWORD|AUTH|CREDENTIALS?)(_|$)")
+_SECRET_KEY = re.compile(r"(^|_)(TOKEN|KEY|SECRET|PASSWORD|AUTH|CREDENTIALS?)(_|$)", re.IGNORECASE)
 
 
 def _sha(value: str) -> str:
@@ -221,7 +221,10 @@ class Executor:
             self._set_run(state="running")
             final = self._climb_ladder()
             self._set_run(state=final)
-            self._trace(None, "run_ended", state=final)
+            if final == "interrupted":
+                self._trace(None, "interrupted", reason="reviewer unavailable")
+            else:
+                self._trace(None, "run_ended", state=final)
             return final
         except LostLease:
             raise
@@ -239,6 +242,12 @@ class Executor:
             attempts = self.state.ledger.attempts(self.run_id)
             if any(a["state"] == "passed" for a in attempts):
                 return "passed"  # e.g. the executor stopped after the attempt passed; never re-run it
+            if attempts and attempts[-1]["state"] == "review_error":
+                # The reviewer was unavailable: review the recorded commit again; never re-run the agent.
+                result, failure = self._rereview(attempts[-1])
+                if result in ("passed", "review_error"):
+                    return "passed" if result == "passed" else "interrupted"
+                continue
             failed = [a for a in attempts if a["state"] in FAILED_ATTEMPT_STATES]
             rung = len(failed)  # interrupted attempts retry the same rung
             if rung >= len(ladder):
@@ -247,6 +256,8 @@ class Executor:
             result, failure = self._attempt(len(attempts) + 1, ladder[rung], feedback)
             if result == "passed":
                 return "passed"
+            if result == "review_error":
+                return "interrupted"  # resumable; `foreman resume` repeats only the review
             if rung + 1 < len(ladder):
                 self._trace(len(attempts) + 1, "escalated", **{"from": ladder[rung], "to": ladder[rung + 1],
                                                               "reason": failure[:300]})
@@ -326,13 +337,32 @@ class Executor:
         if check_rc != 0:
             return self._finish(n, "check_failed", f"The check exited {check_rc}: `{task.check}`\nOutput tail:\n{check_tail}")
 
+        if config["ladder"].get("review"):
+            self._set_attempt(n, state="reviewing")
+        return self._review_step(n, agent_name, commit_sha, check_rc, check_tail, result.cost_usd)
+
+    def _rereview(self, attempt: sqlite3.Row) -> tuple[str, str]:
+        """Review a ``review_error`` attempt's recorded commit again. While this runs the attempt
+        stays ``review_error``, so an interruption here never leads to the agent being re-run."""
+        n = attempt["n"]
+        check_out = self.state.run_dir(self.run_id) / str(n) / "check.out"
+        check_tail = check_out.read_text(errors="replace")[-TAIL_CHARS:] if check_out.exists() else ""
+        self._trace(n, "review_resumed")
+        return self._review_step(n, attempt["agent"], attempt["commit_sha"], attempt["check_rc"], check_tail,
+                                 attempt["cost_usd"])
+
+    def _review_step(self, n: int, agent_name: str, commit_sha: str, check_rc: int, check_tail: str,
+                     prior_cost: float | None) -> tuple[str, str]:
+        """Review the diff ``base_sha..commit_sha``, retrying once without a verdict. Returns the attempt's
+        final state: passed, rejected, or review_error (the run then stops as interrupted)."""
+        config = self.config
         reviewer_name = config["ladder"].get("review")
         if not reviewer_name:
             return self._finish(n, "passed", "")
-        self._set_attempt(n, state="reviewing")
         reviewer = config["agents"][reviewer_name]
+        attempt_dir = self.state.run_dir(self.run_id) / str(n)
         diff = gitutil.diff(self.state.repo, self.base_sha, commit_sha)
-        review_text = agents.review_prompt(task.goal, task.check, check_rc, check_tail, diff)
+        review_text = agents.review_prompt(self.task.goal, self.task.check, check_rc, check_tail, diff)
         verdict, reasons, review_cost, review_wall, tries = "error", "", None, 0.0, 0
         while verdict == "error" and tries < 2:  # one retry when the review gives no usable verdict
             tries += 1
@@ -343,10 +373,11 @@ class Executor:
             if review.cost_usd is not None:
                 review_cost = (review_cost or 0) + review.cost_usd
             review_wall += review.wall_s
-        cost = None if result.cost_usd is None and review_cost is None else (result.cost_usd or 0) + (review_cost or 0)
+        cost = None if prior_cost is None and review_cost is None else (prior_cost or 0) + (review_cost or 0)
         self._set_attempt(n, review_verdict=verdict, cost_usd=cost)
         self._trace(n, "review_finished", reviewer=reviewer_name, verdict=verdict, reasons=reasons, tries=tries,
-                    same_model=_model(reviewer) == _model(agent), cost_usd=review_cost, wall_s=round(review_wall, 2))
+                    same_model=_model(reviewer) == _model(config["agents"][agent_name]), cost_usd=review_cost,
+                    wall_s=round(review_wall, 2))
         if verdict == "error":
             return self._finish(n, "review_error", f"The review could not be completed ({reasons}); the change was not judged.")
         if verdict != "approve":

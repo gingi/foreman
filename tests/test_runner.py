@@ -17,7 +17,7 @@ from foreman.config import load_config, load_task
 FAKE = str(PACKAGE_ROOT / "tests" / "fake_agent.py")
 MODES = ("good", "wrong", "crash", "hang-once", "approve", "reject", "ramble", "tamper", "bg-tamper", "dumpenv",
          "shadow")
-PASSTHROUGH = ["FAKE_AGENT_LOG", "FAKE_HANG_MARKER"]
+PASSTHROUGH = ["FAKE_AGENT_LOG", "FAKE_HANG_MARKER", "FAKE_REVIEW_OK"]
 CHECK = 'python3 -c "import calc; assert calc.add(2, 3) == 5, calc.add(2, 3)"'
 
 
@@ -430,6 +430,8 @@ def test_redact_masks_secret_looking_cmd_arguments():
     assert masked["agents"]["a"]["cmd"] == ["tool", "--token", "<redacted>", "--api-key=<redacted>", "<redacted>",
                                             "{prompt}"]
     assert len(hashes) == 3 and cfg["agents"]["a"]["cmd"][2] == "abc"  # the input is not modified
+    masked, _ = runner.redact({"agents": {"a": {"cmd": ["x"], "env": {"my_api_token": "t", "MAX_OUTPUT_TOKENS": "9"}}}})
+    assert masked["agents"]["a"]["env"] == {"my_api_token": "<redacted>", "MAX_OUTPUT_TOKENS": "9"}
 
 
 def test_check_gets_check_env_passthrough_but_the_agent_does_not(env, monkeypatch):
@@ -453,17 +455,22 @@ def test_policy_hides_other_attempts_worktrees_but_not_its_own(env):
     assert guard.evaluate("Bash", {"command": "find . -type f && cat calc.py"}, policy2, str(second))[0]
 
 
-def test_review_without_verdict_is_retried_once_then_a_review_error(env, capsys):
+def test_unavailable_reviewer_interrupts_and_resume_repeats_only_the_review(env, monkeypatch, capsys):
     tmp_path, repo, task = env
     assert main(["run", str(task), "--config", config(tmp_path, ["good", "good"], review="ramble")]) == 1
     state, run, attempts = only_run(repo)
-    assert [a["state"] for a in attempts] == ["review_error", "review_error"]
-    assert log(tmp_path).count("ramble") == 4  # two tries per attempt
+    assert run["state"] == "interrupted" and [a["state"] for a in attempts] == ["review_error"]  # no escalation
+    assert log(tmp_path) == ["good", "ramble", "ramble"]  # one retry
     review = next(e for e in trace.read(state.trace_path(run["id"])) if e["event"] == "review_finished")
     assert review["verdict"] == "error" and review["tries"] == 2
-    prompt = (state.run_dir(run["id"]) / "1" / "review-prompt.md").read_text()
-    assert "You have no tools and no file access" in prompt
-    assert "2 review errors" in capsys.readouterr().out
+    assert "You have no tools and no file access" in (state.run_dir(run["id"]) / "1" / "review-prompt.md").read_text()
+    assert "1 review errors" in capsys.readouterr().out
+
+    monkeypatch.setenv("FAKE_REVIEW_OK", "1")
+    assert main(["resume", run["id"], "--repo", str(repo)]) == 0
+    _, run, attempts = only_run(repo)
+    assert run["state"] == "passed" and [a["state"] for a in attempts] == ["passed"]
+    assert log(tmp_path) == ["good", "ramble", "ramble", "ramble"]  # the implementer was not called again
 
 
 def test_eval_measures_the_reviewer_separately(env):
@@ -476,3 +483,7 @@ def test_eval_measures_the_reviewer_separately(env):
     assert result["review_verdicts"] == ["reject"] and result["review_false_rejects"] == 1
     summary = evaluate.summarize(results)
     assert "Resolved by check alone: 1/1" in summary and "approve 0 / reject 1 / error 0" in summary
+
+    interrupted = {**result, "state": "interrupted", "resolved": False}
+    assert "Pass rate: 0/1 = 0% (Wilson 95% CI 0%-79%) (1 interrupted, excluded)" in evaluate.summarize(
+        [result, interrupted])

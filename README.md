@@ -14,8 +14,9 @@ Each attempt:
 
 If the check fails or the reviewer rejects, the next agent on the ladder gets a fresh
 worktree plus a short summary of the failure. A review whose last line is not a verdict
-is retried once; if it still has none, the attempt ends as `review_error`, which escalates
-like a rejection but is reported separately. Every step is recorded in a SQLite ledger
+is retried once; if it still has none, the attempt ends as `review_error` and the run stops
+as `interrupted` (reviewer unavailable). `foreman resume` then repeats only the review of
+that attempt's recorded commit; the agent is not run again. Every step is recorded in a SQLite ledger
 and a JSONL trace, so an interrupted run can be resumed without repeating finished attempts.
 
 Requirements: Python 3.11+, git, and the agent CLIs you configure (by default `claude`).

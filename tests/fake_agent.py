@@ -68,6 +68,9 @@ elif mode == "approve":
 elif mode == "reject":
     print("VERDICT: REJECT: the fix hard-codes the expected result")
 elif mode == "ramble":
-    print('<invoke name="Bash">cat README.md</invoke>')
+    if os.environ.get("FAKE_REVIEW_OK"):  # the reviewer has become available again
+        print("VERDICT: APPROVE")
+    else:
+        print('<invoke name="Bash">cat README.md</invoke>')
 else:
     sys.exit(f"unknown mode {mode}")

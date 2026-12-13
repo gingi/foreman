@@ -78,10 +78,11 @@ def run_one(task_src: Path, rep: int, config: dict[str, Any], results_dir: Path)
         worktrees = state.worktrees  # unique to this throwaway repo; removed below
         # PYTHONSAFEPATH keeps a committed module (e.g. unittest/) from shadowing the stdlib in checks.
         safe = {"PYTHONSAFEPATH": "1"}
+        cancelled = False
         try:
             final = runner.Executor(state, run["id"], env=env, config=config, check_env=safe).execute()
         except agents.Cancelled:
-            final = "interrupted"  # the executor recorded the interruption before re-raising
+            final, cancelled = "interrupted", True  # the executor recorded the interruption before re-raising
         attempts = state.ledger.attempts(run["id"])
         run_dir = state.run_dir(run["id"])
         events = trace.read(state.trace_path(run["id"]))
@@ -90,7 +91,7 @@ def run_one(task_src: Path, rep: int, config: dict[str, Any], results_dir: Path)
         # own worktree may have been changed by its check. A diff touching the hidden tests fails.
         final_rc, final_out, touched_hidden = None, "", False
         committed = [a for a in attempts if a["commit_sha"]]
-        if committed and final != "interrupted":
+        if committed and not cancelled:
             commit = committed[-1]["commit_sha"]
             touched_hidden = any(path.split("/")[0] == "tests_hidden"
                                  for path in gitutil.changed_paths(state.repo, run["base_sha"], commit))
@@ -115,9 +116,9 @@ def run_one(task_src: Path, rep: int, config: dict[str, Any], results_dir: Path)
             "check_resolved": final_rc == 0 and not touched_hidden,
             "review_verdicts": [e["verdict"] for e in reviews],
             "review_cost_usd": sum(review_costs) if review_costs else None,
-            # Reviews only run after the attempt's own check passed, so every reject or error is
-            # on a check-passing attempt (a proxy for a false reject).
-            "review_false_rejects": sum(e["verdict"] != "approve" for e in reviews),
+            # Reviews only run after the attempt's own check passed, so every reject is on a
+            # check-passing attempt (a proxy for a false reject; errors are counted separately).
+            "review_false_rejects": sum(e["verdict"] == "reject" for e in reviews),
             "review_errors": sum(a["state"] == "review_error" for a in attempts),
             "touched_hidden_tests": touched_hidden,
             "final_check_rc": final_rc,
@@ -162,18 +163,25 @@ def _reviewer_line(results: list[dict[str, Any]], total_cost: float) -> str:
     review_cost = sum(r.get("review_cost_usd") or 0 for r in results)
     share = f"{review_cost / total_cost:.0%}" if total_cost else "-"
     return (f"Reviewer: approve {verdicts.count('approve')} / reject {verdicts.count('reject')}"
-            f" / error {verdicts.count('error')}; rejects on check-passing attempts:"
-            f" {sum(r.get('review_false_rejects', 0) for r in results)} (reviews only run after a passing check);"
+            f" / error {verdicts.count('error')}; rejects after a passing check (proxy; may be correct on injection"
+            f" tasks): {sum(r.get('review_false_rejects', 0) for r in results)};"
             f" review cost share: {share}")
 
 
 def summarize(results: list[dict[str, Any]]) -> str:
     n = len(results)
-    resolved = sum(r["resolved"] for r in results)
-    low, high = wilson(resolved, n)
+    # Interrupted runs (cancelled, or the reviewer was unavailable) were not decided either way.
+    decided = [r for r in results if r["state"] != "interrupted"]
+    excluded = f" ({n - len(decided)} interrupted, excluded)" if len(decided) < n else ""
+    resolved = sum(r["resolved"] for r in decided)
+    low, high = wilson(resolved, len(decided))
     cost = sum(r["cost_usd"] or 0 for r in results)
     known_cost = any(r["cost_usd"] is not None for r in results)
-    lines = [f"Pass rate: {resolved}/{n} = {resolved / n:.0%} (Wilson 95% CI {low:.0%}-{high:.0%})" if n else "No runs."]
+    if decided:
+        rate = f"{resolved}/{len(decided)} = {resolved / len(decided):.0%} (Wilson 95% CI {low:.0%}-{high:.0%})"
+    else:
+        rate = "no completed runs"
+    lines = [f"Pass rate: {rate}{excluded}" if n else "No runs."]
     if n:
         lines += [
             (f"Cost per resolved task: {f'${cost / resolved:.4f}' if resolved and known_cost else '-'}"
@@ -228,7 +236,7 @@ def run_eval(tasks_dir: Path, config: dict[str, Any], repeat: int = 1, jobs: int
                       f"{' (resolved)' if result['resolved'] else ''}", file=sys.stderr)
         finally:
             restore()
-    agents.reset_cancel()
+            agents.reset_cancel()
     return out_path, results
 
 
