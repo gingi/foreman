@@ -32,6 +32,16 @@ class AgentResult:
     denials: list[dict[str, Any]] = field(default_factory=list)  # claude-json permission_denials
 
 
+# Agents and checks start from these variables only, so credentials in foreman's own
+# environment (SSH_AUTH_SOCK, *_TOKEN, AWS_*, ...) never reach them unless an agent's
+# config names them in env_passthrough.
+SAFE_ENV = ("PATH", "HOME", "LANG", "TMPDIR", "TERM", "USER", "SHELL")
+
+
+def base_env() -> dict[str, str]:
+    return {key: value for key, value in os.environ.items() if key in SAFE_ENV or key.startswith("LC_")}
+
+
 def endpoint_env(names: list[str]) -> dict[str, str]:
     """Resolve each variable from the environment, else from the ``env`` block of the real
     ``~/.claude/settings.json``. Agents may run with a fake HOME, so resolve before launch."""
@@ -154,15 +164,15 @@ def review_prompt(goal: str, check: str, check_rc: int, check_tail: str, diff: s
     )
 
 
-_VERDICT = re.compile(r"^VERDICT:\s*(APPROVE|REJECT)\s*:?\s*(.*)$", re.IGNORECASE)
+_VERDICT = re.compile(r"^VERDICT: (?:(APPROVE)|REJECT(?::\s*(.*))?)$")
 
 
 def parse_verdict(text: str) -> tuple[str, str]:
     """Read the verdict from the final non-empty line only; anything else is a rejection."""
-    lines = [line.strip().strip("*`_ ") for line in text.splitlines() if line.strip()]
+    lines = [line.strip().strip("*`") for line in text.splitlines() if line.strip()]
     match = _VERDICT.match(lines[-1]) if lines else None
     if match is None:
         return "reject", "no verdict"
-    if match[1].upper() == "APPROVE":
+    if match[1]:
         return "approve", ""
-    return "reject", match[2].strip() or "no reasons given"
+    return "reject", (match[2] or "").strip() or "no reasons given"

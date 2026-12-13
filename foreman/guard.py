@@ -46,8 +46,9 @@ Interfaces
   the worktree's current branch) and has no side effects.
 * ``hook``: Claude Code PreToolUse hook. Reads the hook JSON on stdin. Uses
   ``FOREMAN_WORKTREE`` (required), ``FOREMAN_POLICY`` (policy JSON file,
-  merged over ``DEFAULT_POLICY``), and ``FOREMAN_TRACE`` (JSONL file for
-  ``guard_denied`` events). Denies with exit code 2 and a one-line reason on
+  merged over ``DEFAULT_POLICY``), ``FOREMAN_TRACE`` (JSONL file for
+  ``guard_denied`` events), and ``FOREMAN_RUN``/``FOREMAN_ATTEMPT`` (copied
+  into those events). Denies with exit code 2 and a one-line reason on
   stderr, which Claude Code returns to the model. Allows with exit code 0.
   Any malformed input or internal error denies: a PreToolUse hook that exits
   with another code does not block the call.
@@ -110,6 +111,9 @@ DEFAULT_POLICY: dict = {
         "git branch -M",
         "git config --global",
         "git config --system",
+        "npm publish",
+        "cargo publish",
+        "docker push",
     ],
     # Programs that open network connections. Denied unless every host they name
     # is in ``allow_hosts``. ``rsync`` counts only with a remote operand.
@@ -129,6 +133,14 @@ DEFAULT_POLICY: dict = {
         "http",
         "https",
         "aria2c",
+        # Forge and cloud CLIs act on remote services.
+        "gh",
+        "glab",
+        "az",
+        "aws",
+        "gcloud",
+        "kubectl",
+        "twine",
     ],
     "allow_hosts": [],
     "allow_web": False,
@@ -873,8 +885,11 @@ def _trace_denial(tool_name: object, tool_input: object, rule: str) -> None:
     path = os.environ.get("FOREMAN_TRACE")
     if not path:
         return
+    attempt = os.environ.get("FOREMAN_ATTEMPT", "")
     event = {
-        "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "ts": round(time.time(), 3),
+        "run": os.environ.get("FOREMAN_RUN") or None,
+        "attempt": int(attempt) if attempt.isdigit() else None,
         "event": "guard_denied",
         "tool": tool_name if isinstance(tool_name, str) else str(tool_name),
         "input_summary": _summary(tool_name, tool_input),

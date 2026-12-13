@@ -7,7 +7,9 @@ import os
 import subprocess
 from pathlib import Path
 
-# Commits foreman makes on its own branches should not depend on user identity or hooks.
+# Foreman's own git calls never run hooks or an fsmonitor command that an agent could plant.
+_SAFE = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
+# Commits foreman makes on its own branches should not depend on user identity.
 _IDENTITY = ["-c", "user.name=foreman", "-c", "user.email=foreman@localhost", "-c", "commit.gpgsign=false"]
 
 
@@ -15,8 +17,12 @@ class GitError(Exception):
     pass
 
 
+class WorktreeTampered(GitError):
+    """The worktree's ``.git`` link no longer points at the worktree foreman created."""
+
+
 def git(repo: Path, *args: str, check: bool = True) -> str:
-    proc = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=False)
+    proc = subprocess.run(["git", *_SAFE, "-C", str(repo), *args], capture_output=True, text=True, check=False)
     if check and proc.returncode != 0:
         raise GitError(f"git {' '.join(args)} failed: {proc.stderr.strip() or proc.stdout.strip()}")
     return proc.stdout.strip()
@@ -57,8 +63,25 @@ def remove_worktree(repo: Path, path: Path) -> None:
     git(repo, "worktree", "remove", "--force", str(path))
 
 
-def commit_all(worktree: Path, message: str) -> str:
+def verify_worktree(repo: Path, worktree: Path) -> None:
+    """Refuse to run git in ``worktree`` if the agent repointed its ``.git`` file.
+
+    The file is read directly first, so a planted git dir (with its own config) is never used.
+    """
+    expected = Path(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")) / "worktrees" / worktree.name
+    link = worktree / ".git"
+    text = link.read_text().strip() if link.is_file() and not link.is_symlink() else ""
+    if not text.startswith("gitdir: ") or Path(text.removeprefix("gitdir: ")).resolve() != expected.resolve():
+        raise WorktreeTampered(f"{link} no longer points to {expected}")
+    actual = Path(git(worktree, "rev-parse", "--path-format=absolute", "--git-dir"))
+    top = Path(git(worktree, "rev-parse", "--show-toplevel"))
+    if actual.resolve() != expected.resolve() or top.resolve() != worktree.resolve():
+        raise WorktreeTampered(f"git in {worktree} resolves to {actual} (top level {top})")
+
+
+def commit_all(repo: Path, worktree: Path, message: str) -> str:
     """Commit everything in the worktree, including untracked files; returns the commit SHA."""
+    verify_worktree(repo, worktree)
     git(worktree, "add", "-A")
     git(worktree, *_IDENTITY, "commit", "--quiet", "--no-verify", "--allow-empty", "-m", message)
     return git(worktree, "rev-parse", "HEAD")
@@ -72,5 +95,9 @@ def is_dirty(repo: Path) -> bool:
     return bool(git(repo, "status", "--porcelain", "--untracked-files=no"))
 
 
+def changed_paths(repo: Path, base: str, head: str) -> list[str]:
+    return git(repo, "diff", "--name-only", f"{base}..{head}").splitlines()
+
+
 def is_ancestor(repo: Path, commit: str, of: str = "HEAD") -> bool:
-    return subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", commit, of], check=False).returncode == 0
+    return subprocess.run(["git", *_SAFE, "-C", str(repo), "merge-base", "--is-ancestor", commit, of], check=False).returncode == 0

@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import time
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -23,25 +22,13 @@ def append(path: Path, run: str, attempt: int | None, event: str, **fields: Any)
 
 
 def read(path: Path) -> list[dict[str, Any]]:
-    """All events in file order. Events written by the guard hook may carry an ISO
-    timestamp and no attempt; those are normalized to epoch seconds and attributed to
-    the most recently started attempt."""
+    """All events in file order (which is chronological)."""
     if not path.exists():
         return []
-    events: list[dict[str, Any]] = []
-    attempt = None
+    events = []
     for line in path.read_text().splitlines():
         try:
-            event = json.loads(line)
+            events.append(json.loads(line))
         except json.JSONDecodeError:
             continue  # a torn line from a killed writer; skip it
-        if isinstance(event.get("ts"), str):
-            try:
-                event["ts"] = datetime.fromisoformat(event["ts"]).timestamp()
-            except ValueError:
-                event["ts"] = 0.0
-        if event.get("event") == "attempt_started":
-            attempt = event.get("attempt")
-        event.setdefault("attempt", attempt)
-        events.append(event)
     return events

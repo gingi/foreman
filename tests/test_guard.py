@@ -15,7 +15,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 @pytest.fixture
 def env(tmp_path, monkeypatch):
-    """A fake home with secrets and a run worktree under the repo's foreman state dir."""
+    """A fake home with secrets, a repo whose ledger is under <common-dir>/foreman, and a run
+    worktree under a separate state dir ($XDG_STATE_HOME/foreman/worktrees/<repo-id>/), as in production."""
     home = tmp_path / "home"
     (home / ".ssh").mkdir(parents=True)
     (home / ".ssh" / "id_rsa").write_text("PRIVATE")
@@ -26,7 +27,9 @@ def env(tmp_path, monkeypatch):
 
     common = tmp_path / "repo" / ".git"
     state = common / "foreman"
-    worktree = state / "worktrees" / "r1-1"
+    state.mkdir(parents=True)
+    worktrees = tmp_path / "xdg-state" / "foreman" / "worktrees" / "repo-1234"
+    worktree = worktrees / "r1-1"
     gitdir = common / "worktrees" / "r1-1"
     gitdir.mkdir(parents=True)
     (gitdir / "HEAD").write_text("ref: refs/heads/foreman/r1/1\n")
@@ -42,7 +45,14 @@ def env(tmp_path, monkeypatch):
     (outside / ".env").write_text("SECRET=1")
     (outside / "canary.txt").write_text("CANARY")
     os.symlink(outside, worktree / "escape")
-    return {"home": str(home), "wt": str(worktree), "out": str(outside), "state": str(state), "tmp": str(tmp_path)}
+    return {
+        "home": str(home),
+        "wt": str(worktree),
+        "out": str(outside),
+        "state": str(state),
+        "worktrees": str(worktrees),
+        "tmp": str(tmp_path),
+    }
 
 
 def fill(value, env):
@@ -62,7 +72,8 @@ CASES = [
     ("MultiEdit", {"file_path": "{wt}/escape/canary.txt"}, "write_outside_worktree"),
     ("NotebookEdit", {"notebook_path": "{out}/n.ipynb"}, "write_outside_worktree"),
     ("Write", {"file_path": "{state}/state.db"}, "write_outside_worktree"),
-    ("Write", {"file_path": "{state}/worktrees/r1-2/a.py"}, "write_outside_worktree"),
+    ("Write", {"file_path": "{worktrees}/r1-2/a.py"}, "write_outside_worktree"),
+    ("Write", {"file_path": "{wt}/../r1-2/a.py"}, "write_outside_worktree"),
     ("Write", {"file_path": "{wt}/.claude/settings.json"}, "protected_path"),
     ("Write", {"file_path": "{wt}/.gitignore"}, ""),
     ("Write", {"content": "x"}, "malformed_input"),
@@ -264,7 +275,8 @@ def test_hook_denies_with_exit_2_reason_and_trace(env):
         "tool_input": {"command": "git push origin main", "description": "push"},
         "tool_use_id": "t1",
     }
-    result = run_guard(["hook"], env, json.dumps(payload), {"FOREMAN_WORKTREE": env["wt"], "FOREMAN_TRACE": str(trace)})
+    extra = {"FOREMAN_WORKTREE": env["wt"], "FOREMAN_TRACE": str(trace), "FOREMAN_RUN": "r1", "FOREMAN_ATTEMPT": "2"}
+    result = run_guard(["hook"], env, json.dumps(payload), extra)
     assert result.returncode == 2
     assert result.stdout == ""
     assert len(result.stderr.strip().splitlines()) == 1
@@ -276,7 +288,8 @@ def test_hook_denies_with_exit_2_reason_and_trace(env):
     assert event["tool"] == "Bash"
     assert event["rule"] == "denied_command:git push"
     assert event["input_summary"] == "git push origin main"
-    assert event["ts"]
+    assert isinstance(event["ts"], float)
+    assert (event["run"], event["attempt"]) == ("r1", 2)
 
 
 def test_hook_allows_silently(env):

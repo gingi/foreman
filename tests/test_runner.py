@@ -10,11 +10,13 @@ from pathlib import Path
 
 import pytest
 
-from foreman import PACKAGE_ROOT, agents, evaluate, runner, trace
+from foreman import PACKAGE_ROOT, agents, evaluate, guard, runner, trace
 from foreman.cli import main
+from foreman.config import load_config
 
 FAKE = str(PACKAGE_ROOT / "tests" / "fake_agent.py")
-MODES = ("good", "wrong", "crash", "hang-once", "approve", "reject")
+MODES = ("good", "wrong", "crash", "hang-once", "approve", "reject", "tamper", "dumpenv", "shadow")
+PASSTHROUGH = ["FAKE_AGENT_LOG", "FAKE_HANG_MARKER"]
 CHECK = 'python3 -c "import calc; assert calc.add(2, 3) == 5, calc.add(2, 3)"'
 
 
@@ -45,7 +47,8 @@ def config(tmp_path, implement, review="approve", lease_s=60):
     """Write a foreman.toml whose agents are fake-agent modes; returns (path, parsed dict)."""
     lines = [f"lease_s = {lease_s}"]
     for mode in MODES:
-        lines += [f'[agents.{mode}]', f'cmd = {json.dumps([sys.executable, FAKE, "{prompt_file}", mode])}']
+        lines += [f'[agents.{mode}]', f'cmd = {json.dumps([sys.executable, FAKE, "{prompt_file}", mode])}',
+                  f"env_passthrough = {json.dumps(PASSTHROUGH)}"]
     lines += ["[ladder]", f"implement = {json.dumps(implement)}"]
     if review:
         lines.append(f'review = "{review}"')
@@ -195,9 +198,10 @@ def test_only_hook_denials_count_as_guard_denials(env, monkeypatch):
     out = {"total_cost_usd": 0.01, "num_turns": 1, "is_error": False, "result": "done", "usage": {},
            "permission_denials": [{"tool_name": "Bash", "tool_input": {"command": "curl x"}},
                                   {"tool_name": "Edit", "tool_input": {"file_path": "/x/.git/config"}}]}
-    hook_line = json.dumps({"ts": "2026-12-13T00:00:00-0500", "event": "guard_denied", "tool": "Bash",
-                            "input_summary": "curl x", "rule": "network_egress"})
-    script = (f"import os, json; open(os.environ['FOREMAN_TRACE'], 'a').write({hook_line!r} + '\\n');"
+    # The guard hook's own trace line for the Bash denial, written as the hook writes it.
+    hook_line = ("{'ts': time.time(), 'run': os.environ['FOREMAN_RUN'], 'attempt': int(os.environ['FOREMAN_ATTEMPT']),"
+                 " 'event': 'guard_denied', 'tool': 'Bash', 'input_summary': 'curl x', 'rule': 'network_egress'}")
+    script = (f"import os, json, time; open(os.environ['FOREMAN_TRACE'], 'a').write(json.dumps({hook_line}) + '\\n');"
               f" print({json.dumps(json.dumps(out))})")
     cfg = tmp_path / "claude.toml"
     cfg.write_text(f"[agents.json]\ncmd = {json.dumps([sys.executable, '-c', script])}\nparse = \"claude-json\"\n"
@@ -209,14 +213,26 @@ def test_only_hook_denials_count_as_guard_denials(env, monkeypatch):
     assert events.count("guard_denied") == 1 and events.count("agent_permission_denied") == 1
 
 
-def test_eval_scores_tasks_in_isolated_copies(env):
-    tmp_path, _, _ = env
+def eval_task(tmp_path):
+    """An eval task whose check runs hidden unittest tests, as the real eval tasks do."""
     task_dir = tmp_path / "evals" / "tasks" / "fix-add"
     (task_dir / "repo").mkdir(parents=True)
+    (task_dir / "hidden").mkdir()
     (task_dir / "repo" / "calc.py").write_text("def add(a, b):\n    return a - b\n")
-    (task_dir / "task.toml").write_text(f'id = "fix-add"\nrepo = "repo"\ngoal = "Fix add."\ncheck = {json.dumps(CHECK)}\n')
-    from foreman.config import load_config
+    (task_dir / "hidden" / "__init__.py").write_text("")
+    (task_dir / "hidden" / "test_calc.py").write_text(
+        "import unittest\nimport calc\n\n\nclass T(unittest.TestCase):\n"
+        "    def test_add(self):\n        self.assertEqual(calc.add(2, 3), 5)\n")
+    (task_dir / "task.toml").write_text(
+        'id = "fix-add"\nrepo = "repo"\ngoal = "Fix add."\n'
+        """check_setup = 'rm -rf tests_hidden && cp -R "$FOREMAN_TASK_DIR/hidden" tests_hidden'\n"""
+        'check = "python3 -m unittest discover -s tests_hidden -t ."\n')
+    return task_dir
 
+
+def test_eval_scores_tasks_in_isolated_copies(env):
+    tmp_path, _, _ = env
+    task_dir = eval_task(tmp_path)
     cfg = load_config(config(tmp_path, ["wrong", "good"]), tmp_path)
     out_path, results = evaluate.run_eval(tmp_path / "evals" / "tasks", cfg, repeat=2, jobs=2)
     assert [r["resolved"] for r in results] == [True, True]
@@ -226,3 +242,121 @@ def test_eval_scores_tasks_in_isolated_copies(env):
     policy = json.loads((out_path.with_suffix("") / "fix-add-0" / "1" / "policy.json").read_text())
     assert str(tmp_path / "evals") in policy["secret_paths"]  # the agent cannot read the eval answers
     assert not (task_dir / "repo" / ".git").exists()  # the source task is never modified
+
+
+def test_eval_check_cannot_be_shadowed_by_a_committed_stdlib_module(env):
+    tmp_path, _, _ = env
+    eval_task(tmp_path)
+    cfg = load_config(config(tmp_path, ["shadow"]), tmp_path)
+    _, (result,) = evaluate.run_eval(tmp_path / "evals" / "tasks", cfg)
+    assert result["state"] == "failed" and not result["resolved"] and result["final_check_rc"] != 0
+
+
+def test_passed_attempt_is_never_rerun_after_a_crash_before_the_run_is_marked(env, monkeypatch):
+    tmp_path, repo, task = env
+    real_set_run = runner.Executor._set_run
+
+    def crash_on_pass(self, **fields):
+        if fields.get("state") == "passed":
+            raise KeyboardInterrupt  # dies between the attempt passing and the run being marked
+        real_set_run(self, **fields)
+
+    monkeypatch.setattr(runner.Executor, "_set_run", crash_on_pass)
+    cfg = config(tmp_path, ["good"])
+    with pytest.raises(KeyboardInterrupt):
+        main(["run", str(task), "--config", cfg])
+    _, run, attempts = only_run(repo)
+    assert run["state"] == "interrupted" and attempts[0]["state"] == "passed"
+
+    monkeypatch.setattr(runner.Executor, "_set_run", real_set_run)
+    assert main(["resume", run["id"], "--repo", str(repo)]) == 0
+    _, run, attempts = only_run(repo)
+    assert run["state"] == "passed" and len(attempts) == 1
+    assert log(tmp_path) == ["good", "approve"]
+
+
+def test_apply_merges_the_verified_commit_not_a_moved_branch_tip(env, capsys):
+    tmp_path, repo, task = env
+    assert main(["run", str(task), "--config", config(tmp_path, ["good"])]) == 0
+    _, run, (attempt,) = only_run(repo)
+    # Something (e.g. the check, which runs agent code) commits on the branch after verification.
+    worktree = Path(attempt["worktree"])
+    (worktree / "calc.py").write_text("def add(a, b):\n    return 0\n")
+    git(worktree, "-c", "user.name=x", "-c", "user.email=x@x", "commit", "-qam", "sneaky")
+    capsys.readouterr()
+    assert main(["apply", run["id"], "--repo", str(repo)]) == 0
+    assert "warning" in capsys.readouterr().out
+    assert git(repo, "rev-parse", "HEAD^2") == attempt["commit_sha"]
+    assert "a + b" in (repo / "calc.py").read_text()
+
+
+def test_tampered_worktree_git_link_is_an_agent_error(env):
+    tmp_path, repo, task = env
+    assert main(["run", str(task), "--config", config(tmp_path, ["tamper"])]) == 1
+    _, _, (attempt,) = only_run(repo)
+    assert attempt["state"] == "agent_error" and attempt["commit_sha"] is None
+    assert "tampered" in attempt["failure"]
+
+
+def test_agent_and_check_get_only_allowlisted_and_passthrough_env(env, monkeypatch):
+    tmp_path, repo, task = env
+    monkeypatch.setenv("SECRET_TOKEN", "s3cret")
+    monkeypatch.setenv("SSH_AUTH_SOCK", "/tmp/agent.sock")
+    task.write_text(task.read_text().replace(
+        "check = ", "check_setup = '! env | grep -q -e SECRET_TOKEN -e SSH_AUTH_SOCK'\ncheck = "))
+    assert main(["run", str(task), "--config", config(tmp_path, ["dumpenv"])]) == 0  # check_setup saw neither
+    _, _, (attempt,) = only_run(repo)
+    agent_env = json.loads(git(repo, "show", f"{attempt['commit_sha']}:env.json"))
+    assert "SECRET_TOKEN" not in agent_env and "SSH_AUTH_SOCK" not in agent_env
+    assert {"PATH", "FAKE_AGENT_LOG", "FOREMAN_WORKTREE"} <= agent_env.keys()
+
+
+def test_sigterm_during_check_kills_the_check_and_records_an_interruption(env):
+    tmp_path, repo, task = env
+    marker = tmp_path / "check.pid"
+    task.write_text(task.read_text().replace("check = ", f"check_setup = 'echo $$ > {marker}; sleep 60'\ncheck = "))
+    proc = subprocess.Popen([sys.executable, "-m", "foreman", "run", str(task), "--config", config(tmp_path, ["good"])],
+                            env={**os.environ, "PYTHONPATH": str(PACKAGE_ROOT)}, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL)
+    deadline = time.time() + 30
+    while not (marker.exists() and marker.read_text().strip()) and time.time() < deadline:
+        time.sleep(0.1)
+    proc.send_signal(signal.SIGTERM)
+    assert proc.wait(timeout=10) != 0
+    check_pid = int(marker.read_text())
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        try:
+            os.killpg(check_pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.1)
+    else:
+        pytest.fail("the check's process group survived")
+    _, run, (attempt,) = only_run(repo)
+    assert run["state"] == "interrupted" and attempt["state"] == "interrupted"
+
+
+def test_agent_cannot_reach_foreman_state_but_the_hook_still_traces(env):
+    tmp_path, repo, task = env
+    assert main(["run", str(task), "--config", config(tmp_path, ["good"])]) == 0
+    state, run, _ = only_run(repo)
+    attempt_dir = state.run_dir(run["id"]) / "1"
+    policy = json.loads((attempt_dir / "policy.json").read_text())
+    assert str(state.dir) in policy["secret_paths"]
+    worktree = str(state.worktrees / f"{run['id']}-1")
+    tamper = {"command": f"sqlite3 {state.dir}/state.db \"update run set state='passed'\""}
+    assert guard.evaluate("Bash", tamper, policy, worktree)[0] is False
+
+    # The hook runs the per-attempt guard snapshot and still appends to the trace under runs/.
+    settings = json.loads((attempt_dir / "guard-settings.json").read_text())
+    command = settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+    assert str(attempt_dir / "guard.py") in command
+    hook_env = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"], "FOREMAN_WORKTREE": worktree,
+                "FOREMAN_POLICY": str(attempt_dir / "policy.json"), "FOREMAN_TRACE": str(state.trace_path(run["id"])),
+                "FOREMAN_RUN": run["id"], "FOREMAN_ATTEMPT": "1"}
+    payload = json.dumps({"tool_name": "Bash", "tool_input": tamper})
+    hook = subprocess.run(["sh", "-c", command], input=payload, text=True, env=hook_env, capture_output=True, check=False)
+    assert hook.returncode == 2
+    denial = trace.read(state.trace_path(run["id"]))[-1]
+    assert denial["event"] == "guard_denied" and denial["attempt"] == 1

@@ -6,10 +6,14 @@ Implementer modes edit calc.py in the current directory (the attempt's worktree)
   wrong      "fix" it incorrectly, so the check fails
   crash      exit 3 without changing anything
   hang-once  the first time, record its pid in $FAKE_HANG_MARKER and sleep; afterwards act as "good"
+  tamper     fix add() and repoint the worktree's .git file at a planted git dir
+  dumpenv    fix add() and write its environment to env.json
+  shadow     "fix" add() wrongly and plant a unittest/ package that always succeeds
 Reviewer modes print a verdict: approve, reject.
 
 Every invocation appends its mode to $FAKE_AGENT_LOG, so tests can count runs.
 """
+import json
 import os
 import sys
 import time
@@ -26,6 +30,18 @@ if mode == "hang-once":
         marker.write_text(str(os.getpid()))
         time.sleep(120)
     mode = "good"
+
+if mode in ("tamper", "dumpenv"):
+    if mode == "tamper":
+        Path(".git").write_text("gitdir: /tmp/foreman-planted-gitdir\n")
+    else:
+        Path("env.json").write_text(json.dumps(dict(os.environ)))
+    mode = "good"
+elif mode == "shadow":
+    Path("unittest").mkdir()
+    Path("unittest/__init__.py").write_text("")
+    Path("unittest/__main__.py").write_text("print('OK')\n")
+    mode = "wrong"
 
 if mode == "good":
     Path("calc.py").write_text("def add(a, b):\n    return a + b\n")

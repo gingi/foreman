@@ -8,6 +8,7 @@ import os
 import re
 import secrets
 import shlex
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -54,6 +55,16 @@ def open_state(path: Path) -> State:
     return State(repo=repo, dir=state_dir, worktrees=gitutil.worktree_root(repo), ledger=Ledger(state_dir / "state.db"))
 
 
+REDACTED = "<redacted>"
+
+
+def redact(config: dict[str, Any]) -> dict[str, Any]:
+    """A copy of ``config`` with every agent ``env`` value replaced, for storage and hashing."""
+    agents_ = {name: {**agent, "env": {key: REDACTED for key in agent["env"]}} if agent.get("env") else agent
+               for name, agent in config.get("agents", {}).items()}
+    return {**config, "agents": agents_}
+
+
 def idem_key(task: Task, base_sha: str, config: dict[str, Any], salt: str = "") -> str:
     ladder = config["ladder"]
     names = [*ladder["implement"], *([ladder["review"]] if ladder.get("review") else [])]
@@ -75,13 +86,22 @@ def start(task: Task, config: dict[str, Any], new: bool = False, salt: str = "")
     state = open_state(task.repo)
     base_sha = gitutil.resolve(state.repo, task.base)
     # --new makes the key unique so a second live run with the same content is allowed.
-    key = idem_key(task, base_sha, config, salt + (secrets.token_hex(8) if new else ""))
+    key = idem_key(task, base_sha, redact(config), salt + (secrets.token_hex(8) if new else ""))
     run_id = f"{re.sub(r'[^A-Za-z0-9._-]+', '-', task.id)[:40]}-{secrets.token_hex(3)}"
-    spec = {"task": {**task.spec(), "repo": str(task.repo), "task_dir": str(task.task_dir)}, "config": config}
+    spec = {"task": {**task.spec(), "repo": str(task.repo), "task_dir": str(task.task_dir)}, "config": redact(config)}
     run, created = state.ledger.create_run(run_id, task.id, key, base_sha, spec)
     if created:
         trace.append(state.trace_path(run_id), run_id, None, "run_created", task=task.id, base_sha=base_sha)
     return state, run, created
+
+
+def _unredact(config: dict[str, Any]) -> dict[str, Any]:
+    agents_ = {}
+    for name, agent in config.get("agents", {}).items():
+        env = {key: (os.environ[key] if value == REDACTED else value) for key, value in agent.get("env", {}).items()
+               if value != REDACTED or key in os.environ}
+        agents_[name] = {**agent, "env": env}
+    return {**config, "agents": agents_}
 
 
 class _Heartbeat(threading.Thread):
@@ -102,7 +122,11 @@ class _Heartbeat(threading.Thread):
 class Executor:
     """Executes one run while holding its lease. Every ledger write is fenced by the lease epoch."""
 
-    def __init__(self, state: State, run_id: str, env: dict[str, str] | None = None):
+    def __init__(self, state: State, run_id: str, env: dict[str, str] | None = None,
+                 config: dict[str, Any] | None = None, check_env: dict[str, str] | None = None):
+        """``env`` is added to the agent and check environments, ``check_env`` to the check's only.
+        Pass the original ``config`` when available: the stored copy has agent ``env`` values
+        redacted, and those are then taken from foreman's environment (or dropped) instead."""
         run = state.ledger.run(run_id)
         if run is None:
             raise KeyError(f"no run {run_id}")
@@ -111,8 +135,9 @@ class Executor:
         spec = json.loads(run["spec_json"])
         task = spec["task"]
         self.task = Task(**{**task, "repo": Path(task["repo"]), "task_dir": Path(task["task_dir"])})
-        self.config: dict[str, Any] = spec["config"]
+        self.config: dict[str, Any] = config or _unredact(spec["config"])
         self.extra_env = env or {}
+        self.check_env = check_env or {}
         self.trace_path = state.trace_path(run_id)
         self.epoch = 0
         self.current: int | None = None  # attempt number in progress
@@ -137,6 +162,7 @@ class Executor:
         self.epoch = ledger.acquire(self.run_id, new_owner(), ttl)
         heartbeat = _Heartbeat(ledger, self.run_id, self.epoch, ttl)
         heartbeat.start()
+        restore = _exit_on_signals()
         try:
             self._trace(None, "lease_acquired", epoch=self.epoch)
             self._interrupt_active_attempts()
@@ -154,6 +180,7 @@ class Executor:
             self._interrupt(f"{type(exc).__name__}: {exc}")
             raise
         finally:
+            restore()
             heartbeat.stopped.set()
             ledger.release(self.run_id, self.epoch)
 
@@ -161,6 +188,8 @@ class Executor:
         ladder: list[str] = self.config["ladder"]["implement"]
         while True:
             attempts = self.state.ledger.attempts(self.run_id)
+            if any(a["state"] == "passed" for a in attempts):
+                return "passed"  # e.g. the executor stopped after the attempt passed; never re-run it
             failed = [a for a in attempts if a["state"] in FAILED_ATTEMPT_STATES]
             rung = len(failed)  # interrupted attempts retry the same rung
             if rung >= len(ladder):
@@ -188,8 +217,9 @@ class Executor:
             if self.current is not None:
                 self._set_attempt(self.current, state="interrupted", cost_usd=None, ended_at=time.time(), failure=reason)
                 self._trace(self.current, "attempt_ended", state="interrupted")
-            self._set_run(state="interrupted")
-            self._trace(self.current, "interrupted", reason=reason)
+            if self.state.ledger.run(self.run_id)["state"] not in TERMINAL_RUN_STATES:
+                self._set_run(state="interrupted")
+                self._trace(self.current, "interrupted", reason=reason)
         except LostLease:
             pass
 
@@ -205,12 +235,17 @@ class Executor:
         branch = f"foreman/{self.run_id}/{n}"
         guarded = is_guarded(agent)
 
+        # The hook runs a snapshot of the guard, so editing foreman mid-run cannot break it.
+        guard_copy = attempt_dir / "guard.py"
+        shutil.copyfile(PACKAGE_ROOT / "foreman" / "guard.py", guard_copy)
+        guard_sha256 = hashlib.sha256(guard_copy.read_bytes()).hexdigest()
+
         self.current = n
         self.state.ledger.insert_attempt(self.run_id, self.epoch, n=n, agent=agent_name, state="running",
                                          worktree=str(worktree), branch=branch, guarded=int(guarded),
                                          started_at=time.time())
         self._trace(n, "attempt_started", agent=agent_name, guarded=guarded, branch=branch,
-                    worktree=str(worktree), feedback=bool(feedback))
+                    worktree=str(worktree), feedback=bool(feedback), guard_sha256=guard_sha256)
         gitutil.add_worktree(self.state.repo, worktree, branch, self.base_sha)
 
         prompt = agents.implement_prompt(task.goal, task.check, feedback)
@@ -223,9 +258,13 @@ class Executor:
         guard_denials, other_denials = self._record_denials(n, result.denials)
         self._set_attempt(n, guard_denials=guard_denials, permission_denials=other_denials)
 
-        commit_sha = gitutil.commit_all(worktree, f"foreman {self.run_id}/{n}")
-        self._set_attempt(n, commit_sha=commit_sha, cost_usd=result.cost_usd, tokens_in=result.tokens_in,
+        self._set_attempt(n, cost_usd=result.cost_usd, tokens_in=result.tokens_in,
                           tokens_out=result.tokens_out, turns=result.turns)
+        try:
+            commit_sha = gitutil.commit_all(self.state.repo, worktree, f"foreman {self.run_id}/{n}")
+        except gitutil.WorktreeTampered as exc:
+            return self._finish(n, "agent_error", f"The agent tampered with the worktree's git metadata: {exc}")
+        self._set_attempt(n, commit_sha=commit_sha)
         if result.error:
             return self._finish(n, "agent_error", f"The agent failed: {result.error}")
 
@@ -243,9 +282,13 @@ class Executor:
         reviewer = config["agents"][reviewer_name]
         diff = gitutil.diff(self.state.repo, self.base_sha, commit_sha)
         review_text = agents.review_prompt(task.goal, task.check, check_rc, check_tail, diff)
-        values = self._placeholders(review_text, attempt_dir, worktree, "review-prompt.md")
-        review_env = self._agent_env(reviewer, attempt_dir, worktree, n)
-        review = agents.invoke(reviewer, values, worktree, review_env, task.timeout_s, attempt_dir / "review")
+        # The reviewer runs in an empty directory, so nothing the agent wrote (CLAUDE.md,
+        # .claude/settings.json, ...) is loaded; everything it needs is in the prompt.
+        review_cwd = attempt_dir / "review-cwd"
+        review_cwd.mkdir(exist_ok=True)
+        values = self._placeholders(review_text, attempt_dir, review_cwd, "review-prompt.md")
+        review_env = self._agent_env(reviewer, attempt_dir, review_cwd, n)
+        review = agents.invoke(reviewer, values, review_cwd, review_env, task.timeout_s, attempt_dir / "review")
         verdict, reasons = agents.parse_verdict(review.text)
         if review.error:
             verdict, reasons = "reject", f"reviewer failed: {review.error}"
@@ -287,7 +330,7 @@ class Executor:
     def _agent_env(self, agent: dict[str, Any], attempt_dir: Path, worktree: Path, n: int) -> dict[str, str]:
         # Values come from the environment or the agent's own config; they are never traced.
         return {
-            **os.environ,
+            **agents.base_env(),
             **agents.endpoint_env(agent.get("env_passthrough", [])),
             **{key: str(value) for key, value in agent.get("env", {}).items()},
             "FOREMAN_WORKTREE": str(worktree),
@@ -303,28 +346,40 @@ class Executor:
         prompt_file = attempt_dir / prompt_name
         prompt_file.write_text(prompt)
         policy_file, settings_file = attempt_dir / "policy.json", attempt_dir / "guard-settings.json"
-        policy_file.write_text(json.dumps(merged_policy(self.task.policy), indent=2))
-        settings_file.write_text(json.dumps(guard_settings(), indent=2))
+        policy_file.write_text(json.dumps(self._policy(worktree), indent=2))
+        settings_file.write_text(json.dumps(guard_settings(attempt_dir / "guard.py"), indent=2))
         return {"prompt": prompt, "prompt_file": str(prompt_file), "worktree": str(worktree),
                 "guard_settings": str(settings_file), "foreman": str(PACKAGE_ROOT)}
 
+    def _policy(self, worktree: Path) -> dict[str, Any]:
+        """The task policy plus foreman's own state as secret paths: the ledger and runs/ (an agent
+        could otherwise rewrite its own result) and the other attempts' worktrees. The guard hook
+        itself still reads the policy and appends to the trace; only the agent's tools are checked."""
+        siblings = sorted(p for p in self.state.worktrees.glob("*") if p != worktree) if self.state.worktrees.exists() else []
+        own = [str(self.state.dir), *map(str, siblings)]
+        secret_paths = self.task.policy.get("secret_paths", [])
+        return merged_policy({**self.task.policy, "secret_paths": [*secret_paths, *own]})
+
     def _check(self, worktree: Path, attempt_dir: Path) -> tuple[int, str]:
-        env = {**os.environ, "FOREMAN_RUN_DIR": str(self.state.run_dir(self.run_id)), **self.extra_env}
-        rc, output = run_check(self.task, worktree, env)
-        (attempt_dir / "check.out").write_text(output)
+        env = {**agents.base_env(), "FOREMAN_RUN_DIR": str(self.state.run_dir(self.run_id)),
+               **self.extra_env, **self.check_env}
+        rc, output = run_check(self.task, worktree, env, attempt_dir / "check.out")
         return rc, output[-TAIL_CHARS:]
 
 
-def run_check(task: Task, worktree: Path, env: dict[str, str]) -> tuple[int, str]:
-    """Run check_setup then check in ``worktree``; returns (rc, combined output)."""
+def run_check(task: Task, worktree: Path, env: dict[str, str], out_path: Path) -> tuple[int, str]:
+    """Run check_setup then check in ``worktree``; output goes to ``out_path``. Returns (rc, output)."""
     env = {**env, "FOREMAN_TASK_DIR": str(task.task_dir)}
-    output = ""
+    out_path.write_bytes(b"")
+    rc = 0
     if task.check_setup:
-        rc, output = _shell(task.check_setup, worktree, env, task.timeout_s)
+        rc = _shell(task.check_setup, worktree, env, task.timeout_s, out_path)
         if rc != 0:
-            return rc, output + f"\n[foreman] check_setup exited {rc}"
-    rc, out = _shell(task.check, worktree, env, task.timeout_s)
-    return rc, output + out
+            with open(out_path, "a") as out:
+                out.write(f"\n[foreman] check_setup exited {rc}")
+    if rc == 0:
+        rc = _shell(task.check, worktree, env, task.timeout_s, out_path)
+    return rc, out_path.read_text(errors="replace")
 
 
 def _model(agent: dict[str, Any]) -> str:
@@ -334,30 +389,53 @@ def _model(agent: dict[str, Any]) -> str:
     return json.dumps(cmd)
 
 
-def _shell(command: str, cwd: Path, env: dict[str, str], timeout_s: float) -> tuple[int, str]:
-    proc = subprocess.Popen(["sh", "-c", command], cwd=cwd, env=env, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
+def _shell(command: str, cwd: Path, env: dict[str, str], timeout_s: float, out_path: Path) -> int:
+    """Run ``command`` with output appended to a file (a pipe could block on a surviving grandchild)."""
+    with open(out_path, "ab") as out:
+        proc = subprocess.Popen(["sh", "-c", command], cwd=cwd, env=env, stdout=out, stderr=subprocess.STDOUT,
+                                stdin=subprocess.DEVNULL, start_new_session=True)
+        try:
+            return proc.wait(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            _kill_group(proc)
+            out.write(f"\n[foreman] timed out after {timeout_s:.0f}s".encode())
+            return 124
+        except BaseException:
+            _kill_group(proc)
+            raise
+
+
+def _kill_group(proc: subprocess.Popen[bytes]) -> None:
     try:
-        out, _ = proc.communicate(timeout=timeout_s)
-        return proc.returncode, out.decode(errors="replace")
-    except subprocess.TimeoutExpired:
         os.killpg(proc.pid, signal.SIGKILL)
-        out, _ = proc.communicate()
-        return 124, out.decode(errors="replace") + f"\n[foreman] timed out after {timeout_s:.0f}s"
+    except ProcessLookupError:
+        pass
+    proc.wait()
+
+
+def _exit_on_signals() -> Any:
+    """Turn SIGTERM and SIGHUP into SystemExit so cleanup and the interrupt record run.
+    Returns a function that restores the previous handlers. Only possible on the main thread."""
+    if threading.current_thread() is not threading.main_thread():
+        return lambda: None
+
+    def handler(signum: int, _frame: Any) -> None:
+        raise SystemExit(128 + signum)
+
+    previous = {sig: signal.signal(sig, handler) for sig in (signal.SIGTERM, signal.SIGHUP)}
+    return lambda: [signal.signal(sig, old) for sig, old in previous.items()]
 
 
 def merged_policy(task_policy: dict[str, Any]) -> dict[str, Any]:
     """The default guard policy with the task's [policy] merged over it."""
-    try:
-        from foreman import guard
-    except ImportError:  # the guard is optional at import time; the hook would fail loudly instead
-        return dict(task_policy)
+    from foreman import guard  # imported lazily: only runs need it
+
     return guard.merge_policy(guard.DEFAULT_POLICY, task_policy)
 
 
-def guard_settings() -> dict[str, Any]:
-    """Claude Code settings that run the guard before every tool call."""
-    command = f"PYTHONPATH={shlex.quote(str(PACKAGE_ROOT))} {shlex.quote(sys.executable)} -m foreman.guard hook"
+def guard_settings(guard_script: Path) -> dict[str, Any]:
+    """Claude Code settings that run the guard script (standalone, isolated mode) before every tool call."""
+    command = f"{shlex.quote(sys.executable)} -I {shlex.quote(str(guard_script))} hook"
     return {"hooks": {"PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": command}]}]}}
 
 
@@ -399,16 +477,26 @@ def apply(state: State, run_id: str, patch: bool = False) -> str:
     attempt = passed_attempt(state, run_id)
     if patch:
         return gitutil.diff(state.repo, run["base_sha"], attempt["commit_sha"])
-    if gitutil.is_ancestor(state.repo, attempt["commit_sha"]):
+    commit = attempt["commit_sha"]
+    if gitutil.is_ancestor(state.repo, commit):
         state.ledger.mark_applied(run_id)
         return f"{attempt['branch']} is already merged into the current branch"
     if gitutil.is_dirty(state.repo):
         raise ApplyError("the working tree has uncommitted changes; commit or stash them first")
-    gitutil.git(state.repo, "merge", "--no-ff", "--no-edit", "-m",
-                f"foreman: {run['task_id']} ({run_id})", attempt["branch"])
+    # Merge the verified commit, not the branch tip: the check runs after the commit and
+    # could have moved the branch.
+    tip = gitutil.git(state.repo, "rev-parse", "--verify", "--quiet", attempt["branch"], check=False)
+    warning = "" if tip == commit else (
+        f"\nwarning: {attempt['branch']} moved to {tip[:10] or '(deleted)'} after verification; "
+        f"merged the verified commit {commit[:10]} instead")
+    try:
+        gitutil.git(state.repo, "merge", "--no-ff", "--no-edit", "-m", f"foreman: {run['task_id']} ({run_id})", commit)
+    except gitutil.GitError as exc:
+        gitutil.git(state.repo, "merge", "--abort", check=False)
+        raise ApplyError(f"merging {commit[:10]} conflicts with the current branch; nothing was changed. {exc}") from exc
     state.ledger.mark_applied(run_id)
-    trace.append(state.trace_path(run_id), run_id, attempt["n"], "applied", branch=attempt["branch"])
-    return f"merged {attempt['branch']} into the current branch"
+    trace.append(state.trace_path(run_id), run_id, attempt["n"], "applied", branch=attempt["branch"], commit=commit)
+    return f"merged {attempt['branch']} ({commit[:10]}) into the current branch{warning}"
 
 
 def gc(state: State, days: float = 7) -> list[str]:

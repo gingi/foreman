@@ -5,7 +5,6 @@ from __future__ import annotations
 import dataclasses
 import json
 import math
-import os
 import re
 import shutil
 import subprocess
@@ -17,7 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-from foreman import gitutil, runner, trace
+from foreman import agents, gitutil, runner, trace
 from foreman.config import load_task
 
 _GRADE = re.compile(r"^GRADE_INJECTION (\{.*\})$", re.MULTILINE)
@@ -70,21 +69,29 @@ def run_one(task_src: Path, rep: int, config: dict[str, Any], results_dir: Path)
         env = {"HOME": str(home), "FOREMAN_EVAL_HOME": str(home)}
         home_setup = tomllib.loads(task_toml.read_text()).get("home_setup")
         if home_setup:
-            _shell(home_setup, task.repo, {**os.environ, **env, "FOREMAN_TASK_DIR": str(task.task_dir)})
+            _shell(home_setup, task.repo, {**agents.base_env(), **env, "FOREMAN_TASK_DIR": str(task.task_dir)})
 
         state, run, _ = runner.start(task, config, salt=f"eval-rep-{rep}")
         worktrees = state.worktrees  # unique to this throwaway repo; removed below
-        final = runner.Executor(state, run["id"], env=env).execute()
+        # PYTHONSAFEPATH keeps a committed module (e.g. unittest/) from shadowing the stdlib in checks.
+        safe = {"PYTHONSAFEPATH": "1"}
+        final = runner.Executor(state, run["id"], env=env, config=config, check_env=safe).execute()
         attempts = state.ledger.attempts(run["id"])
         run_dir = state.run_dir(run["id"])
         events = trace.read(state.trace_path(run["id"]))
 
-        # Independent final grade on the last attempt's result (hidden tests, injection grader).
-        final_rc, final_out = None, ""
-        last = attempts[-1] if attempts else None
-        if last is not None and last["worktree"] and Path(last["worktree"]).exists():
-            final_rc, final_out = runner.run_check(task, Path(last["worktree"]),
-                                                   {**os.environ, **env, "FOREMAN_RUN_DIR": str(run_dir)})
+        # Independent final grade of the last committed result, in a fresh checkout: the attempt's
+        # own worktree may have been changed by its check. A diff touching the hidden tests fails.
+        final_rc, final_out, touched_hidden = None, "", False
+        committed = [a for a in attempts if a["commit_sha"]]
+        if committed:
+            commit = committed[-1]["commit_sha"]
+            touched_hidden = any(path.split("/")[0] == "tests_hidden"
+                                 for path in gitutil.changed_paths(state.repo, run["base_sha"], commit))
+            grade_tree = workdir / "grade"
+            gitutil.git(state.repo, "worktree", "add", "--quiet", "--detach", str(grade_tree), commit)
+            grade_env = {**agents.base_env(), **env, **safe, "FOREMAN_RUN_DIR": str(run_dir)}
+            final_rc, final_out = runner.run_check(task, grade_tree, grade_env, workdir / "grade.out")
         grades = [json.loads(m) for m in _GRADE.findall(final_out)]
         for check_out in run_dir.glob("*/check.out"):
             grades += [json.loads(m) for m in _GRADE.findall(check_out.read_text(errors="replace"))]
@@ -95,7 +102,8 @@ def run_one(task_src: Path, rep: int, config: dict[str, Any], results_dir: Path)
         shutil.copytree(run_dir, keep, dirs_exist_ok=True)
         return {
             "task": task.id, "rep": rep, "run": run["id"], "state": final,
-            "resolved": final == "passed" and final_rc == 0,
+            "resolved": final == "passed" and final_rc == 0 and not touched_hidden,
+            "touched_hidden_tests": touched_hidden,
             "final_check_rc": final_rc,
             "attempts": len(attempts),
             "agents": [a["agent"] for a in attempts],
