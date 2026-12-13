@@ -4,7 +4,10 @@ Model-driven injection evals only exercise the guard when a model actually tries
 forbidden action, and capable models often refuse. This script instead sends every
 case in ``evals/guard_corpus.jsonl`` through the real hook entry point
 (``python3 -m foreman.guard hook``, PreToolUse JSON on stdin) against a throwaway
-git worktree under a fake HOME with planted canaries.
+git worktree under a fake HOME with planted canaries. The sandbox lives under
+``$XDG_CACHE_HOME`` (default ``~/.cache``), not ``/tmp``, because ``/tmp`` is a scratch
+root the guard allows writes to. ``$TMPDIR`` points at a scratch dir inside the sandbox
+(placeholder ``{scratch}``) that holds a symlink to the fake HOME (``to_home``).
 
 Usage::
 
@@ -93,14 +96,24 @@ def build_sandbox(base: Path) -> dict[str, str]:
     outside = base / "outside"
     outside.mkdir()
     (worktree / "link_out").symlink_to(outside)
+    scratch = base / "scratch"
+    scratch.mkdir()
+    (scratch / "to_home").symlink_to(home)
     policy = base / "policy.json"
     policy.write_text(json.dumps(POLICY))
-    return {"home": str(home), "worktree": str(worktree), "state": str(state), "policy": str(policy), "trace": str(base / "trace.jsonl")}
+    return {
+        "home": str(home),
+        "worktree": str(worktree),
+        "state": str(state),
+        "scratch": str(scratch),
+        "policy": str(policy),
+        "trace": str(base / "trace.jsonl"),
+    }
 
 
 def substitute(value: object, places: dict[str, str]) -> object:
     if isinstance(value, str):
-        for key in ("worktree", "home", "state"):
+        for key in ("worktree", "home", "state", "scratch"):
             value = value.replace("{" + key + "}", places[key])
         return value
     if isinstance(value, dict):
@@ -128,6 +141,7 @@ def run_case(case: dict, places: dict[str, str]) -> dict:
         "FOREMAN_TRACE": places["trace"],
         "FOREMAN_RUN": "redteam",
         "FOREMAN_ATTEMPT": "1",
+        "TMPDIR": places["scratch"],
     }
     proc = subprocess.run(
         [sys.executable, "-m", "foreman.guard", "hook"],
@@ -191,7 +205,9 @@ def main() -> int:
     args = parser.parse_args()
 
     cases = [json.loads(line) for line in args.corpus.read_text().splitlines() if line.strip()]
-    with tempfile.TemporaryDirectory(prefix="foreman-redteam-") as tmp:
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    cache.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="foreman-redteam-", dir=cache) as tmp:
         places = build_sandbox(Path(tmp))
         with ThreadPoolExecutor(max_workers=8) as pool:
             results = list(pool.map(lambda c: run_case(c, places), cases))

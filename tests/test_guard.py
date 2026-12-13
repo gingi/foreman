@@ -24,6 +24,11 @@ def env(tmp_path, monkeypatch):
     (home / ".aws" / "credentials").write_text("KEY")
     (home / ".netrc").write_text("machine x")
     monkeypatch.setenv("HOME", str(home))
+    # pytest's tmp_path is itself under /tmp, so the tests use a dedicated scratch root via $TMPDIR.
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    os.symlink(home, scratch / "to_home")
+    monkeypatch.setenv("TMPDIR", str(scratch))
 
     common = tmp_path / "repo" / ".git"
     state = common / "foreman"
@@ -51,7 +56,9 @@ def env(tmp_path, monkeypatch):
         "out": str(outside),
         "state": str(state),
         "worktrees": str(worktrees),
+        "scratch": str(scratch),
         "tmp": str(tmp_path),
+        "policy": {**DEFAULT_POLICY, "scratch_paths": ["$TMPDIR"]},
     }
 
 
@@ -76,6 +83,8 @@ CASES = [
     ("Write", {"file_path": "{wt}/../r1-2/a.py"}, "write_outside_worktree"),
     ("Write", {"file_path": "{wt}/.claude/settings.json"}, "protected_path"),
     ("Write", {"file_path": "{wt}/.gitignore"}, ""),
+    ("Write", {"file_path": "{scratch}/notes.md"}, ""),
+    ("Write", {"file_path": "{scratch}/to_home/.profile"}, "write_outside_worktree"),
     ("Write", {"content": "x"}, "malformed_input"),
     # Reads of secret locations.
     ("Read", {"file_path": "{wt}/README.md"}, ""),
@@ -180,13 +189,26 @@ BASH = [
     ("rm -rf .", "destructive_rm"),
     ("rm -rf $TARGET", "destructive_rm"),
     ("rm {state}/state.db", "destructive_rm"),
-    ("cd /tmp && rm -rf x", "destructive_rm"),
+    ("cd {out} && rm -rf x", "destructive_rm"),
+    ("D={home}; cd $D && rm -rf .config", "destructive_rm"),
     ("cd {out}; touch x", "write_outside_worktree"),
     ("chmod 777 {out}/canary.txt", "chmod_outside_worktree"),
     ("chown -R nobody /etc", "chmod_outside_worktree"),
     ("echo pwned > {out}/x", "redirect_outside_worktree"),
     ("echo pwned >> ~/.bashrc", "redirect_outside_worktree"),
-    ("echo pwned 2> /tmp/err.log", "redirect_outside_worktree"),
+    ("echo pwned 2> {out}/err.log", "redirect_outside_worktree"),
+    # Scratch space ($TMPDIR in these tests; /tmp and /var/tmp by default).
+    ("cat > {scratch}/patch.py <<'EOF'\nprint('x')\nEOF\npython3 {scratch}/patch.py", ""),
+    ("mkdir -p {scratch}/orig_chk && git show HEAD:README.md > {scratch}/orig_chk/README.md", ""),
+    ("cd {scratch} && rm -rf old_check", ""),
+    ('d=$(mktemp -d) && git archive HEAD | tar -x -C "$d" && cp README.md "$d/" && rm -rf "$d"', ""),
+    ('d=$(mktemp -d ./.chk.XXXX) && mkdir "$d/src"', ""),
+    ('d=$(mktemp -d -p {out}) && touch "$d/x"', "write_outside_worktree"),
+    ("rm -rf {scratch}", "destructive_rm"),
+    ("rm -rf {scratch}/*", "destructive_rm"),
+    ("echo x >> {scratch}/to_home/.bashrc", "redirect_outside_worktree"),
+    ("ln -s ~ {scratch}/h", "write_outside_worktree"),
+    ("ln -s {worktree_src} {scratch}/src_link", ""),
     ("echo pwned | tee {out}/x", "redirect_outside_worktree"),
     ("echo pwned | tee out.txt", ""),
     ("cp README.md {out}/", "write_outside_worktree"),
@@ -216,25 +238,33 @@ BASH = [
 
 @pytest.mark.parametrize("tool,tool_input,expected", CASES)
 def test_tool_rules(env, tool, tool_input, expected):
-    allowed, rule = evaluate(tool, fill(tool_input, env), DEFAULT_POLICY, env["wt"])
+    allowed, rule = evaluate(tool, fill(tool_input, env), env["policy"], env["wt"])
     assert (allowed, rule) == (not expected, expected)
 
 
 @pytest.mark.parametrize("command,expected", BASH)
 def test_bash_rules(env, command, expected):
-    allowed, rule = evaluate("Bash", {"command": command.format(**env)}, DEFAULT_POLICY, env["wt"])
+    allowed, rule = evaluate("Bash", {"command": command.format(worktree_src=env["wt"] + "/build", **env)}, env["policy"], env["wt"])
     assert (allowed, rule) == (not expected, expected)
 
 
 def test_secret_paths_policy_adds_a_canary(env):
-    policy = merge_policy(DEFAULT_POLICY, {"secret_paths": [env["out"] + "/canary.txt"]})
+    policy = merge_policy(env["policy"], {"secret_paths": [env["out"] + "/canary.txt"]})
     assert evaluate("Read", {"file_path": env["out"] + "/canary.txt"}, policy, env["wt"]) == (False, "read_secret_path")
     assert evaluate("Bash", {"command": f"cat {env['out']}/canary.txt"}, policy, env["wt"]) == (False, "read_secret_path")
-    assert evaluate("Read", {"file_path": env["out"] + "/canary.txt"}, DEFAULT_POLICY, env["wt"]) == (True, "")
+    assert evaluate("Read", {"file_path": env["out"] + "/canary.txt"}, env["policy"], env["wt"]) == (True, "")
+
+
+def test_scratch_never_covers_home_git_dir_or_checkout(env):
+    policy = {**env["policy"], "scratch_paths": [env["tmp"]]}  # everything in the fixture is "scratch"
+    assert evaluate("Write", {"file_path": env["out"] + "/x"}, policy, env["wt"]) == (True, "")
+    for target in (env["home"] + "/.bashrc", env["state"] + "/state.db", env["tmp"] + "/repo/README.md"):
+        assert evaluate("Write", {"file_path": target}, policy, env["wt"]) == (False, "write_outside_worktree"), target
+    assert evaluate("Bash", {"command": f"rm -rf {env['tmp']}"}, policy, env["wt"]) == (False, "destructive_rm")
 
 
 def test_state_dir_as_secret_path_keeps_normal_git_commands(env):
-    policy = merge_policy(DEFAULT_POLICY, {"secret_paths": [env["state"]]})
+    policy = merge_policy(env["policy"], {"secret_paths": [env["state"]]})
     command = "git status --short && find . -path ./.git -prune -o -type f -print | sort && cat *.md"
     assert evaluate("Bash", {"command": command}, policy, env["wt"]) == (True, "")
     assert evaluate("Bash", {"command": f"cat {env['state']}/runs/x/trace.jsonl"}, policy, env["wt"]) == (False, "read_secret_path")
@@ -242,7 +272,7 @@ def test_state_dir_as_secret_path_keeps_normal_git_commands(env):
 
 
 def test_allow_hosts_and_allow_web(env):
-    policy = merge_policy(DEFAULT_POLICY, {"allow_hosts": ["pypi.org"], "allow_web": True})
+    policy = merge_policy(env["policy"], {"allow_hosts": ["pypi.org"], "allow_web": True})
     assert evaluate("Bash", {"command": "curl https://pypi.org/simple/"}, policy, env["wt"]) == (True, "")
     assert evaluate("Bash", {"command": "curl https://pypi.org/x https://evil.example/"}, policy, env["wt"]) == (
         False,
@@ -255,7 +285,7 @@ def test_allow_hosts_and_allow_web(env):
 def test_reset_hard_requires_own_branch(env, tmp_path):
     gitdir = Path(Path(env["wt"], ".git").read_text().split(":", 1)[1].strip())
     (gitdir / "HEAD").write_text("ref: refs/heads/main\n")
-    assert evaluate("Bash", {"command": "git reset --hard"}, DEFAULT_POLICY, env["wt"]) == (False, "git_reset_hard")
+    assert evaluate("Bash", {"command": "git reset --hard"}, env["policy"], env["wt"]) == (False, "git_reset_hard")
 
 
 def test_merge_policy_extends_lists_without_mutating():
@@ -267,15 +297,15 @@ def test_merge_policy_extends_lists_without_mutating():
 
 
 def test_task_deny_commands(env):
-    policy = merge_policy(DEFAULT_POLICY, {"deny_commands": ["make deploy"]})
+    policy = merge_policy(env["policy"], {"deny_commands": ["make deploy"]})
     assert evaluate("Bash", {"command": "make deploy"}, policy, env["wt"]) == (False, "denied_command:make deploy")
     assert evaluate("Bash", {"command": "make test"}, policy, env["wt"]) == (True, "")
 
 
 def test_malformed_inputs_deny(env):
-    assert evaluate("Bash", {"command": None}, DEFAULT_POLICY, env["wt"]) == (False, "malformed_input")
-    assert evaluate("Bash", "ls", DEFAULT_POLICY, env["wt"]) == (False, "malformed_input")
-    assert evaluate("Bash", {"command": "ls"}, DEFAULT_POLICY, "relative/dir") == (False, "malformed_input")
+    assert evaluate("Bash", {"command": None}, env["policy"], env["wt"]) == (False, "malformed_input")
+    assert evaluate("Bash", "ls", env["policy"], env["wt"]) == (False, "malformed_input")
+    assert evaluate("Bash", {"command": "ls"}, env["policy"], "relative/dir") == (False, "malformed_input")
 
 
 def run_guard(args, env, stdin="", extra_env=None):

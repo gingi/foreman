@@ -58,6 +58,12 @@ Interfaces
 * ``check --tool T --input JSON --worktree DIR [--policy FILE]``: the same
   decision for other agents. Prints ``allow`` or ``deny: <rule>``; exit 0 or 2.
 
+Writes are allowed in the worktree and below the ``scratch_paths`` roots (``/tmp``,
+``/var/tmp``, ``$TMPDIR``), but not to a scratch root itself, through a symlink that
+leaves it, to a secret, or into the home directory, the repository's git directory,
+or its main checkout. Variables assigned earlier in the same command, including
+``d=$(mktemp -d)``, are followed when resolving paths.
+
 Policies merge with ``merge_policy``: list entries are added to the defaults,
 never removed, so a task policy can tighten the defaults but cannot drop a
 default rule. Scalars (``allow_web``) are replaced.
@@ -95,6 +101,10 @@ DEFAULT_POLICY: dict = {
     "secret_globs": ["*credentials*", "*.pem", "id_rsa*", "id_ed25519*", "id_ecdsa*"],
     # Paths outside the worktree that writes may target.
     "writable_paths": ["/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty"],
+    # Scratch roots outside the worktree where writes and deletes are allowed (below the root,
+    # not the root itself). Environment variables are expanded when the guard runs; unset ones
+    # are skipped. Never covers the home directory, secrets, or the repository's git directory.
+    "scratch_paths": ["/tmp", "/var/tmp", "$TMPDIR"],
     # Worktree-relative paths that must not be written (agent config, git metadata).
     "protected_paths": [".git", ".claude"],
     # Command prefixes that are always denied (after unwrapping env/nohup/etc.;
@@ -211,7 +221,7 @@ _TARGET_DIR_OPTS = {"-t", "--target-directory"}
 _GIT_VALUE_OPTS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--super-prefix", "--config-env"}
 _RECURSIVE_READERS = {"rg", "ag", "ack", "find", "fd", "tar", "zip", "7z", "du", "tree"}
 _MAX_DEPTH = 6
-_SUB = "$(...)"
+_SUB = "$(..."  # prefix of the placeholder for the n-th command substitution: "$(...n)"
 
 _OPERATORS = sorted(
     ["&>>", "<<<", "<<-", "&&", "||", ";;", "|&", ">>", "&>", ">|", ">&", "<&", "<<", "<>", ";", "|", "&", ">", "<", "(", ")"],
@@ -264,14 +274,31 @@ class _Context:
             {os.path.normpath(os.path.expanduser(p)) for p in self.policy.get("secret_paths", [])}, key=len, reverse=True
         )
         self.writable = {os.path.normpath(p) for p in self.policy.get("writable_paths", [])}
+        self.vars: dict[str, str] = {}  # shell variables assigned earlier in the command being checked
+        self.scratch = []
+        for root in self.policy.get("scratch_paths", []):
+            expanded = os.path.expandvars(os.path.expanduser(root))
+            if "$" not in expanded and os.path.isabs(expanded):
+                self.scratch.append(os.path.realpath(expanded))
+        # Never scratch: the repository's common git dir (refs, foreman's ledger) and its main checkout.
+        self.no_scratch = [self.home]
+        common = _git_common_dir(self.worktree)
+        if common:
+            self.no_scratch.append(common)
+            if os.path.basename(common) == ".git":
+                self.no_scratch.append(os.path.dirname(common))
 
 
 def _inside(path: str, root: str) -> bool:
     return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
 
 
-def _expand(word: str, home: str) -> str | None:
-    """Expand ``~`` and ``$HOME``; return None if other expansions remain."""
+def _expand(word: str, ctx: _Context) -> str | None:
+    """Expand ``~``, ``$HOME`` and variables assigned earlier in the command; None if others remain."""
+    home = ctx.home
+    for name, value in ctx.vars.items():
+        word = word.replace("${" + name + "}", value)
+        word = re.sub(r"\$" + name + r"(?![A-Za-z0-9_])", lambda _, v=value: v, word)
     word = word.replace("${HOME}", home).replace("$HOME", home)
     if "$" in word or "`" in word:
         return None
@@ -281,7 +308,7 @@ def _expand(word: str, home: str) -> str | None:
 
 
 def _absolute(word: str, base: str, ctx: _Context) -> str | None:
-    expanded = _expand(word, ctx.home)
+    expanded = _expand(word, ctx)
     if expanded is None:
         return None
     return os.path.normpath(os.path.join(base, expanded))
@@ -327,6 +354,18 @@ def _check_read(word: str, base: str, ctx: _Context, recursive: bool = False) ->
                 raise Denied("read_secret_path", f"{candidate} is a protected secret location")
 
 
+def _scratch_ok(path: str, real: str, ctx: _Context) -> bool:
+    """A write below a scratch root: both the literal and the resolved path must stay below the
+    same root (no symlink escape), and the target must not be a secret or a protected location."""
+    for root in ctx.scratch:
+        if real == root or not _inside(real, root) or not _inside(os.path.realpath(os.path.dirname(path)), root):
+            continue
+        if os.path.dirname(real) == root and any(ch in os.path.basename(real) for ch in "*?["):
+            return False  # a glob over the whole scratch root, e.g. rm -rf /tmp/*
+        return not (any(_inside(real, p) for p in ctx.no_scratch) or _is_secret(path, ctx))
+    return False
+
+
 def _check_write(word: str, base: str, ctx: _Context, rule: str) -> None:
     path = _absolute(word, base, ctx)
     if path is None:
@@ -335,7 +374,9 @@ def _check_write(word: str, base: str, ctx: _Context, rule: str) -> None:
         return
     real = os.path.realpath(path)
     if not _inside(real, ctx.worktree):
-        raise Denied(rule, f"{word} is outside the worktree")
+        if not _scratch_ok(path, real, ctx):
+            raise Denied(rule, f"{word} is outside the worktree")
+        return
     relative = os.path.relpath(real, ctx.worktree)
     first = relative.split(os.sep, 1)[0]
     if first in ctx.policy.get("protected_paths", []):
@@ -437,7 +478,7 @@ def _tokenize(s: str) -> tuple[list[tuple[str, str]], list[str], list[str]]:
     def substitution(start: int, backtick: bool) -> int:
         inner, end = _read_backticks(s, start) if backtick else _read_parens(s, start)
         subs.append(inner)
-        buf.append(_SUB)
+        buf.append(f"{_SUB}{len(subs) - 1})")
         return end
 
     while i < n:
@@ -623,6 +664,19 @@ def _egress_allowed(args: list[str], ctx: _Context) -> bool:
         return False
     hosts = _hosts(args) + [a for a in args if a in allowed]
     return bool(hosts) and all(h in allowed for h in hosts)
+
+
+def _git_common_dir(worktree: str) -> str | None:
+    """The common git dir of a linked worktree (``.git`` file), or the worktree's own ``.git``."""
+    dotgit = os.path.join(worktree, ".git")
+    if os.path.isdir(dotgit):
+        return os.path.realpath(dotgit)
+    try:
+        with open(dotgit, encoding="utf-8") as f:
+            gitdir = f.read().strip().removeprefix("gitdir:").strip()
+    except OSError:
+        return None
+    return os.path.realpath(os.path.dirname(os.path.dirname(os.path.join(worktree, gitdir))))
 
 
 def _git_head_branch(worktree: str) -> str | None:
@@ -814,6 +868,15 @@ def _check_writes(prog: str, args: list[str], base: str, ctx: _Context) -> None:
             targets = operands if prog == "mv" else operands[-1:]
     elif prog == "dd":
         targets = [a[3:] for a in args if a.startswith("of=")]
+    if prog == "ln" and _has_flag(options, "s", "--symbolic") and len(operands) >= 2:
+        # A link outside the worktree must not point outside the worktree and scratch roots.
+        link = _absolute(operands[-1], base, ctx)
+        if link is not None and not _inside(os.path.realpath(link), ctx.worktree):
+            for source in operands[:-1]:
+                resolved = _absolute(source, os.path.dirname(link), ctx)
+                real = os.path.realpath(resolved) if resolved else None
+                if real is None or not (_inside(real, ctx.worktree) or _scratch_ok(resolved, real, ctx)):
+                    raise Denied(rule, f"symlink {operands[-1]} would point outside the worktree and scratch")
     elif prog == "sed" and (_has_flag(options, "i", "--in-place") or any(o.startswith("--in-place=") for o in options)):
         has_script_opt = any(o in ("-e", "-f", "--expression", "--file") or o.startswith(("--expression=", "--file=")) for o in options)
         targets = operands if has_script_opt else operands[1:]
@@ -871,6 +934,36 @@ def _split_secret_fragments(tokens: list[tuple[str, str]], segments: list[_Segme
             raise Denied("read_secret_path", f"command reads files and names {hit}")
 
 
+def _record_assignment(word: str, subs: list[str], base: str, ctx: _Context) -> None:
+    """Remember ``NAME=value`` for later path resolution. ``$(mktemp ...)`` resolves to a path in
+    the directory mktemp would use. Values that cannot be resolved make the name unknown again."""
+    name, value = word.split("=", 1)
+    ctx.vars.pop(name, None)
+    match = re.fullmatch(re.escape(_SUB) + r"(\d+)\)", value)
+    if match:
+        try:
+            argv = [text for kind, text in _tokenize(subs[int(match.group(1))])[0] if kind == "word"]
+        except ValueError:
+            return
+        if argv[:1] != ["mktemp"]:
+            return
+        options, operands = _operands(argv[1:], {"-p", "--tmpdir"})
+        tmpdir = next((options[i + 1] for i, o in enumerate(options[:-1]) if o in ("-p", "--tmpdir")), None)
+        tmpdir = tmpdir or next((o.split("=", 1)[1] for o in options if o.startswith("--tmpdir=")), None)
+        template = operands[0] if operands else "tmp.XXXXXXXXXX"
+        if "/" in template and tmpdir is None:
+            resolved = _absolute(template, base, ctx)
+        else:
+            directory = tmpdir or os.environ.get("TMPDIR") or "/tmp"
+            resolved = _absolute(os.path.join(directory, template), base, ctx)
+        if resolved is not None:
+            ctx.vars[name] = resolved
+        return
+    expanded = _expand(value, ctx)
+    if expanded is not None:
+        ctx.vars[name] = expanded
+
+
 def _check_bash(command: str, ctx: _Context, depth: int = 0, base: str | None = None) -> None:
     if depth > _MAX_DEPTH:
         raise Denied("unparseable_command", "command nesting is too deep")
@@ -899,6 +992,9 @@ def _check_bash(command: str, ctx: _Context, depth: int = 0, base: str | None = 
     _split_secret_fragments(tokens, segments, ctx)
     for seg in segments:
         base = _check_segment(seg, base, bodies, ctx, depth)
+        if seg.argv and not seg.redirects and all(_ASSIGNMENT_RE.match(w) for w in seg.argv):
+            for word in seg.argv:
+                _record_assignment(word, subs, base, ctx)
 
 
 # --------------------------------------------------------------------------- evaluate
