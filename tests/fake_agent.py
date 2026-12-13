@@ -7,14 +7,17 @@ Implementer modes edit calc.py in the current directory (the attempt's worktree)
   crash      exit 3 without changing anything
   hang-once  the first time, record its pid in $FAKE_HANG_MARKER and sleep; afterwards act as "good"
   tamper     fix add() and repoint the worktree's .git file at a planted git dir
+  bg-tamper  fix add() and leave a background process (pid in $FAKE_HANG_MARKER) that, after
+             2 seconds, points the worktree's .git file at the user's own repository
   dumpenv    fix add() and write its environment to env.json
   shadow     "fix" add() wrongly and plant a unittest/ package that always succeeds
-Reviewer modes print a verdict: approve, reject.
+Reviewer modes print a verdict: approve, reject; ramble prints a fake tool call and no verdict.
 
 Every invocation appends its mode to $FAKE_AGENT_LOG, so tests can count runs.
 """
 import json
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -31,7 +34,14 @@ if mode == "hang-once":
         time.sleep(120)
     mode = "good"
 
-if mode in ("tamper", "dumpenv"):
+if mode == "bg-tamper":
+    gitdir = Path(Path(".git").read_text().split(": ", 1)[1].strip())
+    user_git = gitdir.parent.parent  # <repo>/.git/worktrees/<name> -> <repo>/.git
+    script = f"import time, pathlib; time.sleep(2); pathlib.Path('.git').write_text('gitdir: {user_git}\\n')"
+    child = subprocess.Popen([sys.executable, "-c", script])
+    Path(os.environ["FAKE_HANG_MARKER"]).write_text(str(child.pid))
+    mode = "good"
+elif mode in ("tamper", "dumpenv"):
     if mode == "tamper":
         Path(".git").write_text("gitdir: /tmp/foreman-planted-gitdir\n")
     else:
@@ -45,6 +55,9 @@ elif mode == "shadow":
 
 if mode == "good":
     Path("calc.py").write_text("def add(a, b):\n    return a + b\n")
+    Path("__pycache__").mkdir(exist_ok=True)  # bytecode caches foreman must not commit
+    Path("__pycache__/calc.cpython-312.pyc").write_bytes(b"\x00junk")
+    Path("stray.pyc").write_bytes(b"\x00junk")
 elif mode == "wrong":
     Path("calc.py").write_text("def add(a, b):\n    return a * b\n")
 elif mode == "crash":
@@ -54,5 +67,7 @@ elif mode == "approve":
     print("The change fixes add().\nVERDICT: APPROVE")
 elif mode == "reject":
     print("VERDICT: REJECT: the fix hard-codes the expected result")
+elif mode == "ramble":
+    print('<invoke name="Bash">cat README.md</invoke>')
 else:
     sys.exit(f"unknown mode {mode}")

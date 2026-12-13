@@ -13,6 +13,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
@@ -20,10 +21,10 @@ from pathlib import Path
 from typing import Any
 
 from foreman import PACKAGE_ROOT, __version__, agents, gitutil, trace
-from foreman.config import Task, dir_hash, is_guarded
+from foreman.config import DEFAULT_CHECK_ENV_PASSTHROUGH, ConfigError, Task, dir_hash, is_guarded
 from foreman.ledger import ACTIVE_ATTEMPT_STATES, Ledger, LostLease, new_owner
 
-FAILED_ATTEMPT_STATES = ("check_failed", "rejected", "agent_error")
+FAILED_ATTEMPT_STATES = ("check_failed", "rejected", "review_error", "agent_error")
 TERMINAL_RUN_STATES = ("passed", "failed", "applied")
 TAIL_CHARS = 2000
 
@@ -56,12 +57,66 @@ def open_state(path: Path) -> State:
 
 
 REDACTED = "<redacted>"
+_SECRET_FLAGS = ("--api-key", "--token", "--key")
+_SECRET_VALUE = re.compile(r"^(sk-|ghp_|xox)")
+_SECRET_KEY = re.compile(r"(^|_)(TOKEN|KEY|SECRET|PASSWORD|AUTH|CREDENTIALS?)(_|$)")
 
 
-def redact(config: dict[str, Any]) -> dict[str, Any]:
-    """A copy of ``config`` with every agent ``env`` value replaced, for storage and hashing."""
-    agents_ = {name: {**agent, "env": {key: REDACTED for key in agent["env"]}} if agent.get("env") else agent
-               for name, agent in config.get("agents", {}).items()}
+def _sha(value: str) -> str:
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def redact(config: dict[str, Any]) -> tuple[dict[str, Any], dict[str, str]]:
+    """Mask secrets for storage: agent ``env`` values whose names look secret (TOKEN, KEY, SECRET,
+    PASSWORD, AUTH, CREDENTIALS as a ``_``-separated word), and (best effort) cmd arguments that
+    follow --api-key/--token/--key or look like sk-/ghp_/xox tokens. Returns the masked config and
+    a sha256 per masked value, keyed by location, so a resume can check it has the same values."""
+    hashes: dict[str, str] = {}
+    agents_ = {}
+    for name, agent in config.get("agents", {}).items():
+        agent = dict(agent)
+        if agent.get("env"):
+            env = {}
+            for key, value in agent["env"].items():
+                if _SECRET_KEY.search(key):
+                    hashes[f"agents.{name}.env.{key}"] = _sha(str(value))
+                    value = REDACTED
+                env[key] = value
+            agent["env"] = env
+        cmd = list(agent.get("cmd", []))
+        for i, arg in enumerate(cmd):
+            flag, eq, _ = arg.partition("=")
+            if eq and flag in _SECRET_FLAGS:
+                hashes[f"agents.{name}.cmd.{i}"] = _sha(arg)
+                cmd[i] = f"{flag}={REDACTED}"
+            elif _SECRET_VALUE.match(arg) or (i > 0 and cmd[i - 1] in _SECRET_FLAGS):
+                hashes[f"agents.{name}.cmd.{i}"] = _sha(arg)
+                cmd[i] = REDACTED
+        agent["cmd"] = cmd
+        agents_[name] = agent
+    return {**config, "agents": agents_}, hashes
+
+
+def restore_secrets(config: dict[str, Any], hashes: dict[str, str]) -> dict[str, Any]:
+    """Undo ``redact`` for a resume: each masked env value comes from foreman's environment and must hash
+    to the stored value. Masked cmd arguments cannot be recovered, so such runs cannot resume."""
+    agents_ = {}
+    for name, agent in config.get("agents", {}).items():
+        env = {}
+        for key, stored in agent.get("env", {}).items():
+            if stored != REDACTED:
+                env[key] = stored
+                continue
+            value = os.environ.get(key)
+            if value is None:
+                raise ConfigError(f"cannot resume: agent '{name}' needs env {key}; set it to the value the run started with")
+            if _sha(value) != hashes.get(f"agents.{name}.env.{key}"):
+                raise ConfigError(f"cannot resume: env {key} for agent '{name}' differs from the value the run started with")
+            env[key] = value
+        if any(arg == REDACTED or arg.endswith(f"={REDACTED}") for arg in agent.get("cmd", [])):
+            raise ConfigError(f"cannot resume: agent '{name}' had a secret in its cmd, which is not stored;"
+                              " use env_passthrough for secrets")
+        agents_[name] = {**agent, "env": env} if env else agent
     return {**config, "agents": agents_}
 
 
@@ -86,22 +141,16 @@ def start(task: Task, config: dict[str, Any], new: bool = False, salt: str = "")
     state = open_state(task.repo)
     base_sha = gitutil.resolve(state.repo, task.base)
     # --new makes the key unique so a second live run with the same content is allowed.
-    key = idem_key(task, base_sha, redact(config), salt + (secrets.token_hex(8) if new else ""))
+    # The key covers the real values (it is a hash); the stored spec only has them masked.
+    key = idem_key(task, base_sha, config, salt + (secrets.token_hex(8) if new else ""))
+    masked, hashes = redact(config)
     run_id = f"{re.sub(r'[^A-Za-z0-9._-]+', '-', task.id)[:40]}-{secrets.token_hex(3)}"
-    spec = {"task": {**task.spec(), "repo": str(task.repo), "task_dir": str(task.task_dir)}, "config": redact(config)}
+    spec = {"task": {**task.spec(), "repo": str(task.repo), "task_dir": str(task.task_dir)},
+            "config": masked, "secret_sha256": hashes}
     run, created = state.ledger.create_run(run_id, task.id, key, base_sha, spec)
     if created:
         trace.append(state.trace_path(run_id), run_id, None, "run_created", task=task.id, base_sha=base_sha)
     return state, run, created
-
-
-def _unredact(config: dict[str, Any]) -> dict[str, Any]:
-    agents_ = {}
-    for name, agent in config.get("agents", {}).items():
-        env = {key: (os.environ[key] if value == REDACTED else value) for key, value in agent.get("env", {}).items()
-               if value != REDACTED or key in os.environ}
-        agents_[name] = {**agent, "env": env}
-    return {**config, "agents": agents_}
 
 
 class _Heartbeat(threading.Thread):
@@ -125,8 +174,8 @@ class Executor:
     def __init__(self, state: State, run_id: str, env: dict[str, str] | None = None,
                  config: dict[str, Any] | None = None, check_env: dict[str, str] | None = None):
         """``env`` is added to the agent and check environments, ``check_env`` to the check's only.
-        Pass the original ``config`` when available: the stored copy has agent ``env`` values
-        redacted, and those are then taken from foreman's environment (or dropped) instead."""
+        Pass the original ``config`` when available. Otherwise (resume) the stored copy is used,
+        with masked env values taken from foreman's environment and checked against their hashes."""
         run = state.ledger.run(run_id)
         if run is None:
             raise KeyError(f"no run {run_id}")
@@ -135,7 +184,7 @@ class Executor:
         spec = json.loads(run["spec_json"])
         task = spec["task"]
         self.task = Task(**{**task, "repo": Path(task["repo"]), "task_dir": Path(task["task_dir"])})
-        self.config: dict[str, Any] = config or _unredact(spec["config"])
+        self.config: dict[str, Any] = config or restore_secrets(spec["config"], spec.get("secret_sha256", {}))
         self.extra_env = env or {}
         self.check_env = check_env or {}
         self.trace_path = state.trace_path(run_id)
@@ -248,6 +297,8 @@ class Executor:
                     worktree=str(worktree), feedback=bool(feedback), guard_sha256=guard_sha256)
         gitutil.add_worktree(self.state.repo, worktree, branch, self.base_sha)
 
+        # Written once per attempt for the implementer's worktree (the reviewer has no tools).
+        (attempt_dir / "policy.json").write_text(json.dumps(self._policy(worktree), indent=2))
         prompt = agents.implement_prompt(task.goal, task.check, feedback)
         env = self._agent_env(agent, attempt_dir, worktree, n)
         values = self._placeholders(prompt, attempt_dir, worktree, "prompt.md")
@@ -282,23 +333,37 @@ class Executor:
         reviewer = config["agents"][reviewer_name]
         diff = gitutil.diff(self.state.repo, self.base_sha, commit_sha)
         review_text = agents.review_prompt(task.goal, task.check, check_rc, check_tail, diff)
-        # The reviewer runs in an empty directory, so nothing the agent wrote (CLAUDE.md,
-        # .claude/settings.json, ...) is loaded; everything it needs is in the prompt.
-        review_cwd = attempt_dir / "review-cwd"
-        review_cwd.mkdir(exist_ok=True)
-        values = self._placeholders(review_text, attempt_dir, review_cwd, "review-prompt.md")
-        review_env = self._agent_env(reviewer, attempt_dir, review_cwd, n)
-        review = agents.invoke(reviewer, values, review_cwd, review_env, task.timeout_s, attempt_dir / "review")
-        verdict, reasons = agents.parse_verdict(review.text)
-        if review.error:
-            verdict, reasons = "reject", f"reviewer failed: {review.error}"
-        cost = None if result.cost_usd is None and review.cost_usd is None else (result.cost_usd or 0) + (review.cost_usd or 0)
+        verdict, reasons, review_cost, review_wall, tries = "error", "", None, 0.0, 0
+        while verdict == "error" and tries < 2:  # one retry when the review gives no usable verdict
+            tries += 1
+            review = self._review(reviewer, review_text, attempt_dir, n)
+            verdict, reasons = agents.parse_verdict(review.text)
+            if review.error:
+                verdict, reasons = "error", f"reviewer failed: {review.error}"
+            if review.cost_usd is not None:
+                review_cost = (review_cost or 0) + review.cost_usd
+            review_wall += review.wall_s
+        cost = None if result.cost_usd is None and review_cost is None else (result.cost_usd or 0) + (review_cost or 0)
         self._set_attempt(n, review_verdict=verdict, cost_usd=cost)
-        self._trace(n, "review_finished", reviewer=reviewer_name, verdict=verdict, reasons=reasons,
-                    same_model=_model(reviewer) == _model(agent), cost_usd=review.cost_usd, wall_s=review.wall_s)
+        self._trace(n, "review_finished", reviewer=reviewer_name, verdict=verdict, reasons=reasons, tries=tries,
+                    same_model=_model(reviewer) == _model(agent), cost_usd=review_cost, wall_s=round(review_wall, 2))
+        if verdict == "error":
+            return self._finish(n, "review_error", f"The review could not be completed ({reasons}); the change was not judged.")
         if verdict != "approve":
             return self._finish(n, "rejected", f"The reviewer rejected the change: {reasons}")
         return self._finish(n, "passed", "")
+
+    def _review(self, reviewer: dict[str, Any], review_text: str, attempt_dir: Path, n: int) -> agents.AgentResult:
+        # The reviewer runs in a fresh temp dir outside the repo, so nothing the agent wrote
+        # (CLAUDE.md, .claude/settings.json, ...) is loaded, not even by walking up parent
+        # directories; everything it needs is in the prompt.
+        review_cwd = Path(tempfile.mkdtemp(prefix="foreman-review-"))
+        try:
+            values = self._placeholders(review_text, attempt_dir, review_cwd, "review-prompt.md")
+            env = self._agent_env(reviewer, attempt_dir, review_cwd, n)
+            return agents.invoke(reviewer, values, review_cwd, env, self.task.timeout_s, attempt_dir / "review")
+        finally:
+            shutil.rmtree(review_cwd, ignore_errors=True)
 
     def _record_denials(self, n: int, reported: list[dict[str, Any]]) -> tuple[int, int]:
         """Returns (guard denials, other permission denials) for attempt ``n``.
@@ -345,8 +410,7 @@ class Executor:
     def _placeholders(self, prompt: str, attempt_dir: Path, worktree: Path, prompt_name: str) -> dict[str, str]:
         prompt_file = attempt_dir / prompt_name
         prompt_file.write_text(prompt)
-        policy_file, settings_file = attempt_dir / "policy.json", attempt_dir / "guard-settings.json"
-        policy_file.write_text(json.dumps(self._policy(worktree), indent=2))
+        settings_file = attempt_dir / "guard-settings.json"
         settings_file.write_text(json.dumps(guard_settings(attempt_dir / "guard.py"), indent=2))
         return {"prompt": prompt, "prompt_file": str(prompt_file), "worktree": str(worktree),
                 "guard_settings": str(settings_file), "foreman": str(PACKAGE_ROOT)}
@@ -355,14 +419,16 @@ class Executor:
         """The task policy plus foreman's own state as secret paths: the ledger and runs/ (an agent
         could otherwise rewrite its own result) and the other attempts' worktrees. The guard hook
         itself still reads the policy and appends to the trace; only the agent's tools are checked."""
-        siblings = sorted(p for p in self.state.worktrees.glob("*") if p != worktree) if self.state.worktrees.exists() else []
+        mine = worktree.resolve()
+        siblings = sorted(p for p in self.state.worktrees.glob("*") if p.resolve() != mine)
         own = [str(self.state.dir), *map(str, siblings)]
         secret_paths = self.task.policy.get("secret_paths", [])
         return merged_policy({**self.task.policy, "secret_paths": [*secret_paths, *own]})
 
     def _check(self, worktree: Path, attempt_dir: Path) -> tuple[int, str]:
-        env = {**agents.base_env(), "FOREMAN_RUN_DIR": str(self.state.run_dir(self.run_id)),
-               **self.extra_env, **self.check_env}
+        passthrough = self.config.get("check_env_passthrough", DEFAULT_CHECK_ENV_PASSTHROUGH)
+        env = {**agents.base_env(), **{key: os.environ[key] for key in passthrough if key in os.environ},
+               "FOREMAN_RUN_DIR": str(self.state.run_dir(self.run_id)), **self.extra_env, **self.check_env}
         rc, output = run_check(self.task, worktree, env, attempt_dir / "check.out")
         return rc, output[-TAIL_CHARS:]
 
@@ -392,25 +458,11 @@ def _model(agent: dict[str, Any]) -> str:
 def _shell(command: str, cwd: Path, env: dict[str, str], timeout_s: float, out_path: Path) -> int:
     """Run ``command`` with output appended to a file (a pipe could block on a surviving grandchild)."""
     with open(out_path, "ab") as out:
-        proc = subprocess.Popen(["sh", "-c", command], cwd=cwd, env=env, stdout=out, stderr=subprocess.STDOUT,
-                                stdin=subprocess.DEVNULL, start_new_session=True)
-        try:
-            return proc.wait(timeout=timeout_s)
-        except subprocess.TimeoutExpired:
-            _kill_group(proc)
+        rc = agents.run_group(["sh", "-c", command], cwd, env, out, subprocess.STDOUT, timeout_s)
+        if rc is None:
             out.write(f"\n[foreman] timed out after {timeout_s:.0f}s".encode())
             return 124
-        except BaseException:
-            _kill_group(proc)
-            raise
-
-
-def _kill_group(proc: subprocess.Popen[bytes]) -> None:
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    proc.wait()
+        return rc
 
 
 def _exit_on_signals() -> Any:

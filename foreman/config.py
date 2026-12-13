@@ -76,7 +76,7 @@ def task_from_dict(data: dict[str, Any], task_dir: Path) -> Task:
 _CLAUDE_ENV = ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"]
 
 
-def _claude(model: str, *tools: str) -> dict[str, Any]:
+def _claude(model: str, *tools: str, **env: str) -> dict[str, Any]:
     return {
         "cmd": ["claude", "-p", "{prompt}", "--model", model, "--output-format", "json",
                 "--permission-mode", "acceptEdits", "--no-session-persistence",
@@ -84,6 +84,7 @@ def _claude(model: str, *tools: str) -> dict[str, Any]:
                 "--settings", "{guard_settings}"],
         "parse": "claude-json",
         "env_passthrough": _CLAUDE_ENV,
+        **({"env": env} if env else {}),
     }
 
 
@@ -94,10 +95,16 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "agents": {
         "claude-haiku": _claude("haiku", *_IMPLEMENT_TOOLS),
         "claude-sonnet": _claude("sonnet", *_IMPLEMENT_TOOLS),
-        "claude-opus-review": _claude("opus", "--tools", ""),
+        "claude-opus-review": _claude("opus", "--tools", "", CLAUDE_CODE_MAX_OUTPUT_TOKENS="6000"),
     },
     "ladder": {"implement": ["claude-haiku", "claude-sonnet"], "review": "claude-opus-review"},
 }
+
+
+# Variables the check (not the agent) inherits by default: toolchains and proxies a test
+# command commonly needs. Configure with check_env_passthrough; evals use none.
+DEFAULT_CHECK_ENV_PASSTHROUGH = ["VIRTUAL_ENV", "PYTHONPATH", "JAVA_HOME", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
+                                 "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"]
 
 
 def load_config(path: str | Path | None, repo: Path) -> dict[str, Any]:
@@ -132,6 +139,9 @@ def validate_config(config: dict[str, Any]) -> None:
             raise ConfigError(f"agent '{name}': parse must be 'none' or 'claude-json'")
     if config.get("autonomy", "propose") not in ("propose", "apply"):
         raise ConfigError("autonomy must be 'propose' or 'apply'")
+    passthrough = config.get("check_env_passthrough", [])
+    if not isinstance(passthrough, list) or not all(isinstance(key, str) for key in passthrough):
+        raise ConfigError("check_env_passthrough must be a list of variable names")
     if config.get("feedback", "tail") not in ("tail", "none"):
         raise ConfigError("feedback must be 'tail' or 'none'")
 

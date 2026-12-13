@@ -13,7 +13,9 @@ Each attempt:
    check result, and the diff.
 
 If the check fails or the reviewer rejects, the next agent on the ladder gets a fresh
-worktree plus a short summary of the failure. Every step is recorded in a SQLite ledger
+worktree plus a short summary of the failure. A review whose last line is not a verdict
+is retried once; if it still has none, the attempt ends as `review_error`, which escalates
+like a rejection but is reported separately. Every step is recorded in a SQLite ledger
 and a JSONL trace, so an interrupted run can be resumed without repeating finished attempts.
 
 Requirements: Python 3.11+, git, and the agent CLIs you configure (by default `claude`).
@@ -68,6 +70,7 @@ cmd = ["claude", "-p", "{prompt}", "--model", "opus", "--output-format", "json",
        "--tools", "", "--settings", "{guard_settings}"]
 parse = "claude-json"
 env_passthrough = ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"]
+env = { CLAUDE_CODE_MAX_OUTPUT_TOKENS = "6000" }   # caps a reviewer that rambles
 
 [ladder]
 implement = ["claude-haiku", "claude-sonnet"]
@@ -78,6 +81,25 @@ Any CLI agent works: `cmd` placeholders are `{prompt}`, `{prompt_file}`, `{workt
 `{guard_settings}`, and `{foreman}`. Use `parse = "none"` for agents without Claude's JSON
 output. `env_passthrough` names variables to forward, read from the environment or else
 from the `env` block of `~/.claude/settings.json`; their values are never recorded.
+
+Agents and checks do not inherit your whole environment. They get `PATH`, `HOME`, `LANG`,
+`LC_*`, `TMPDIR`, `TERM`, `USER`, and `SHELL`, plus what the config names:
+
+- per agent, `env_passthrough` and an `env` table of fixed values;
+- for the check only, `check_env_passthrough` (top level), which defaults to
+  `["VIRTUAL_ENV", "PYTHONPATH", "JAVA_HOME", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
+  "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"]`. `foreman eval` uses an
+  empty list.
+
+The ledger stores each run's config with `env` values replaced by `<redacted>` when the
+variable name contains TOKEN, KEY, SECRET, PASSWORD, AUTH, or CREDENTIALS as a
+`_`-separated word; other fixed values (for example `CLAUDE_CODE_MAX_OUTPUT_TOKENS`) are
+stored as they are.
+It also masks, on a best-effort basis, cmd arguments that look like secrets: the
+argument after `--api-key`, `--token`, or `--key`, and values starting with `sk-`,
+`ghp_`, or `xox`. Only a sha256 of each masked value is kept. `foreman resume` reads
+masked `env` values from your environment and refuses if one is missing or differs. A run
+with a secret in its cmd cannot be resumed, so pass secrets with `env_passthrough`.
 
 The ledger (`state.db`) and `runs/<run>/` (trace and per-attempt output) live in
 `<git common dir>/foreman/`, so nothing appears in your working tree. Attempt worktrees live

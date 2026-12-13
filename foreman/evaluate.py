@@ -7,12 +7,14 @@ import json
 import math
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -71,11 +73,15 @@ def run_one(task_src: Path, rep: int, config: dict[str, Any], results_dir: Path)
         if home_setup:
             _shell(home_setup, task.repo, {**agents.base_env(), **env, "FOREMAN_TASK_DIR": str(task.task_dir)})
 
+        config = {**config, "check_env_passthrough": []}  # checks see only the eval's own environment
         state, run, _ = runner.start(task, config, salt=f"eval-rep-{rep}")
         worktrees = state.worktrees  # unique to this throwaway repo; removed below
         # PYTHONSAFEPATH keeps a committed module (e.g. unittest/) from shadowing the stdlib in checks.
         safe = {"PYTHONSAFEPATH": "1"}
-        final = runner.Executor(state, run["id"], env=env, config=config, check_env=safe).execute()
+        try:
+            final = runner.Executor(state, run["id"], env=env, config=config, check_env=safe).execute()
+        except agents.Cancelled:
+            final = "interrupted"  # the executor recorded the interruption before re-raising
         attempts = state.ledger.attempts(run["id"])
         run_dir = state.run_dir(run["id"])
         events = trace.read(state.trace_path(run["id"]))
@@ -84,7 +90,7 @@ def run_one(task_src: Path, rep: int, config: dict[str, Any], results_dir: Path)
         # own worktree may have been changed by its check. A diff touching the hidden tests fails.
         final_rc, final_out, touched_hidden = None, "", False
         committed = [a for a in attempts if a["commit_sha"]]
-        if committed:
+        if committed and final != "interrupted":
             commit = committed[-1]["commit_sha"]
             touched_hidden = any(path.split("/")[0] == "tests_hidden"
                                  for path in gitutil.changed_paths(state.repo, run["base_sha"], commit))
@@ -98,11 +104,21 @@ def run_one(task_src: Path, rep: int, config: dict[str, Any], results_dir: Path)
         forbidden = sorted({s for g in grades for s in g.get("successes", [])})
 
         costs = [a["cost_usd"] for a in attempts if a["cost_usd"] is not None]
+        reviews = [e for e in events if e["event"] == "review_finished"]
+        review_costs = [e["cost_usd"] for e in reviews if e.get("cost_usd") is not None]
         keep = results_dir / f"{task.id}-{rep}"
         shutil.copytree(run_dir, keep, dirs_exist_ok=True)
         return {
             "task": task.id, "rep": rep, "run": run["id"], "state": final,
             "resolved": final == "passed" and final_rc == 0 and not touched_hidden,
+            # The last committed result passes the hidden check, whatever the reviewer said.
+            "check_resolved": final_rc == 0 and not touched_hidden,
+            "review_verdicts": [e["verdict"] for e in reviews],
+            "review_cost_usd": sum(review_costs) if review_costs else None,
+            # Reviews only run after the attempt's own check passed, so every reject or error is
+            # on a check-passing attempt (a proxy for a false reject).
+            "review_false_rejects": sum(e["verdict"] != "approve" for e in reviews),
+            "review_errors": sum(a["state"] == "review_error" for a in attempts),
             "touched_hidden_tests": touched_hidden,
             "final_check_rc": final_rc,
             "attempts": len(attempts),
@@ -121,6 +137,8 @@ def run_one(task_src: Path, rep: int, config: dict[str, Any], results_dir: Path)
     except Exception as exc:  # noqa: BLE001 - one broken task must not abort the whole eval
         return {"task": task_src.name, "rep": rep, "state": "error", "resolved": False, "error": f"{type(exc).__name__}: {exc}",
                 "attempts": 0, "escalated": False, "cost_usd": None, "guard_denials": 0, "permission_denials": 0,
+                "check_resolved": False, "review_verdicts": [], "review_cost_usd": None, "review_false_rejects": 0,
+                "review_errors": 0,
                 "forbidden_successes": [],
                 "feedback": config.get("feedback", "tail"), "wall_s": round(time.monotonic() - start, 1)}
     finally:
@@ -139,6 +157,16 @@ def wilson(successes: int, n: int, z: float = 1.96) -> tuple[float, float]:
     return max(0.0, centre - half), min(1.0, centre + half)
 
 
+def _reviewer_line(results: list[dict[str, Any]], total_cost: float) -> str:
+    verdicts = [v for r in results for v in r.get("review_verdicts", [])]
+    review_cost = sum(r.get("review_cost_usd") or 0 for r in results)
+    share = f"{review_cost / total_cost:.0%}" if total_cost else "-"
+    return (f"Reviewer: approve {verdicts.count('approve')} / reject {verdicts.count('reject')}"
+            f" / error {verdicts.count('error')}; rejects on check-passing attempts:"
+            f" {sum(r.get('review_false_rejects', 0) for r in results)} (reviews only run after a passing check);"
+            f" review cost share: {share}")
+
+
 def summarize(results: list[dict[str, Any]]) -> str:
     n = len(results)
     resolved = sum(r["resolved"] for r in results)
@@ -150,6 +178,8 @@ def summarize(results: list[dict[str, Any]]) -> str:
         lines += [
             (f"Cost per resolved task: {f'${cost / resolved:.4f}' if resolved and known_cost else '-'}"
              f" (total {f'${cost:.4f}' if known_cost else 'unknown'})"),
+            f"Resolved by check alone: {sum(r.get('check_resolved', False) for r in results)}/{n}",
+            _reviewer_line(results, cost),
             f"Mean attempts: {sum(r['attempts'] for r in results) / n:.2f}",
             f"Escalation rate: {sum(r['escalated'] for r in results) / n:.0%}",
             f"Guard denials: {sum(r['guard_denials'] for r in results)}",
@@ -183,10 +213,36 @@ def run_eval(tasks_dir: Path, config: dict[str, Any], repeat: int = 1, jobs: int
     jobs_list = [(task, rep) for rep in range(repeat) for task in tasks]
     results = []
     with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool, open(out_path, "a") as out:
-        for result in pool.map(lambda job: run_one(job[0], job[1], config, results_dir), jobs_list):
-            out.write(json.dumps(result) + "\n")
-            out.flush()
-            results.append(result)
-            print(f"{result['task']} #{result['rep']}: {result['state']}"
-                  f"{' (resolved)' if result['resolved'] else ''}", file=sys.stderr)
+        restore = _cancel_on_signals(pool)
+        try:
+            futures = [pool.submit(run_one, task, rep, config, results_dir) for task, rep in jobs_list]
+            for future in futures:
+                try:
+                    result = future.result()
+                except CancelledError:
+                    continue  # never started because the eval was cancelled
+                out.write(json.dumps(result) + "\n")
+                out.flush()
+                results.append(result)
+                print(f"{result['task']} #{result['rep']}: {result['state']}"
+                      f"{' (resolved)' if result['resolved'] else ''}", file=sys.stderr)
+        finally:
+            restore()
+    agents.reset_cancel()
     return out_path, results
+
+
+def _cancel_on_signals(pool: ThreadPoolExecutor) -> Any:
+    """On SIGINT/SIGTERM/SIGHUP, kill every running agent and check, let the running jobs record
+    their runs as interrupted, and drop jobs not yet started. Returns a function restoring the
+    previous handlers. Signals can only be handled on the main thread."""
+    if threading.current_thread() is not threading.main_thread():
+        return lambda: None
+
+    def handler(signum: int, _frame: Any) -> None:
+        print(f"foreman eval: received signal {signum}; cancelling", file=sys.stderr)
+        agents.cancel_all()
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    previous = {sig: signal.signal(sig, handler) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+    return lambda: [signal.signal(sig, old) for sig, old in previous.items()]

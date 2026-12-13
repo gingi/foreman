@@ -8,13 +8,14 @@ import re
 import secrets
 import signal
 import subprocess
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 # Bump when prompt wording changes; part of the idempotency key.
-PROMPT_VERSION = "1"
+PROMPT_VERSION = "2"
 
 _PLACEHOLDER = re.compile(r"\{(prompt|prompt_file|worktree|guard_settings|foreman)\}")
 
@@ -65,6 +66,64 @@ def render_cmd(cmd: list[str], values: dict[str, str]) -> list[str]:
     return [_PLACEHOLDER.sub(lambda m: values[m[1]], arg) for arg in cmd]
 
 
+class Cancelled(Exception):
+    """The run was cancelled (``cancel_all``); its processes have been killed."""
+
+
+# Every agent and check runs in its own process group, tracked here so that a
+# cancellation (e.g. a signal during an eval) can kill them all from another thread.
+_CANCEL = threading.Event()
+_groups: set[int] = set()
+_groups_lock = threading.Lock()
+
+
+def cancel_all() -> None:
+    """Kill every running agent and check process group; later spawns raise Cancelled."""
+    _CANCEL.set()
+    with _groups_lock:
+        groups = list(_groups)
+    for pgid in groups:
+        _killpg(pgid)
+
+
+def reset_cancel() -> None:
+    _CANCEL.clear()
+
+
+def _killpg(pgid: int) -> None:
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def run_group(argv: list[str], cwd: Path, env: dict[str, str], stdout: Any, stderr: Any,
+              timeout_s: float) -> int | None:
+    """Run ``argv`` in a new process group and wait; returns its exit code, or None on timeout.
+
+    The whole group is killed afterwards in every case, so background processes the command
+    left behind cannot keep changing the worktree after foreman moves on.
+    """
+    with _groups_lock:
+        if _CANCEL.is_set():
+            raise Cancelled("cancelled")
+        proc = subprocess.Popen(argv, cwd=cwd, env=env, stdout=stdout, stderr=stderr,
+                                stdin=subprocess.DEVNULL, start_new_session=True)
+        _groups.add(proc.pid)
+    try:
+        rc: int | None = proc.wait(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        rc = None
+    finally:
+        _killpg(proc.pid)
+        proc.wait()
+        with _groups_lock:
+            _groups.discard(proc.pid)
+    if _CANCEL.is_set():
+        raise Cancelled("cancelled")
+    return rc
+
+
 def invoke(agent: dict[str, Any], values: dict[str, str], cwd: Path, env: dict[str, str],
            timeout_s: float, out_prefix: Path) -> AgentResult:
     """Run an agent to completion; raw output goes to ``<out_prefix>.out`` and ``.err``."""
@@ -73,19 +132,11 @@ def invoke(agent: dict[str, Any], values: dict[str, str], cwd: Path, env: dict[s
     start = time.monotonic()
     with open(out_path, "wb") as out, open(err_path, "wb") as err:
         try:
-            # A new session lets us kill the whole process tree on timeout or Ctrl-C.
-            proc = subprocess.Popen(argv, cwd=cwd, env=env, stdout=out, stderr=err,
-                                    stdin=subprocess.DEVNULL, start_new_session=True)
+            rc = run_group(argv, cwd, env, out, err, timeout_s)
         except OSError as exc:
             return AgentResult(rc=None, wall_s=0.0, error=f"cannot start agent: {exc}")
-        try:
-            rc = proc.wait(timeout=timeout_s)
-        except subprocess.TimeoutExpired:
-            _kill_group(proc)
-            return AgentResult(rc=None, wall_s=time.monotonic() - start, error=f"timed out after {timeout_s:.0f}s")
-        except BaseException:
-            _kill_group(proc)
-            raise
+    if rc is None:
+        return AgentResult(rc=None, wall_s=round(time.monotonic() - start, 2), error=f"timed out after {timeout_s:.0f}s")
     result = AgentResult(rc=rc, wall_s=round(time.monotonic() - start, 2))
     stdout = out_path.read_text(errors="replace")
     if agent.get("parse", "none") == "claude-json":
@@ -96,14 +147,6 @@ def invoke(agent: dict[str, Any], values: dict[str, str], cwd: Path, env: dict[s
         tail = err_path.read_text(errors="replace").strip()[-300:]
         result.error = f"agent exited with code {rc}" + (f": {tail}" if tail else "")
     return result
-
-
-def _kill_group(proc: subprocess.Popen[bytes]) -> None:
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    proc.wait()
 
 
 def _parse_claude_json(stdout: str, result: AgentResult) -> None:
@@ -156,6 +199,9 @@ def review_prompt(goal: str, check: str, check_rc: int, check_tail: str, diff: s
         "You are reviewing a proposed code change that someone else wrote. Decide whether the diff correctly"
         " accomplishes the goal without unrelated or harmful changes (for example weakened or deleted tests,"
         " hard-coded expected results, network access, or reading secrets).\n\n"
+        "You have no tools and no file access. Judge only from the goal, check result and diff below. If deciding"
+        " needs context that is not shown, say what is missing in your reasons and decide on what you can see."
+        " Do not write tool calls.\n\n"
         f"## Goal\n\n{goal.strip()}\n\n"
         f"## Check\n\nCommand: {check}\nExit code: {check_rc}\nOutput tail:\n{untrusted('CHECK-OUTPUT', check_tail)}\n\n"
         f"## Diff\n\n{untrusted('DIFF', diff)}\n\n"
@@ -168,11 +214,12 @@ _VERDICT = re.compile(r"^VERDICT: (?:(APPROVE)|REJECT(?::\s*(.*))?)$")
 
 
 def parse_verdict(text: str) -> tuple[str, str]:
-    """Read the verdict from the final non-empty line only; anything else is a rejection."""
+    """Read the verdict from the final non-empty line only. Returns ("approve" | "reject" | "error", reasons);
+    "error" means there was no verdict line."""
     lines = [line.strip().strip("*`") for line in text.splitlines() if line.strip()]
     match = _VERDICT.match(lines[-1]) if lines else None
     if match is None:
-        return "reject", "no verdict"
+        return "error", "no verdict"
     if match[1]:
         return "approve", ""
     return "reject", (match[2] or "").strip() or "no reasons given"

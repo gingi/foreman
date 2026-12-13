@@ -63,28 +63,33 @@ def remove_worktree(repo: Path, path: Path) -> None:
     git(repo, "worktree", "remove", "--force", str(path))
 
 
-def verify_worktree(repo: Path, worktree: Path) -> None:
-    """Refuse to run git in ``worktree`` if the agent repointed its ``.git`` file.
+def _admin_dir(repo: Path, worktree: Path) -> Path:
+    """The git dir foreman created for ``worktree``: ``<common>/worktrees/<name>``."""
+    return Path(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")) / "worktrees" / worktree.name
 
-    The file is read directly first, so a planted git dir (with its own config) is never used.
-    """
-    expected = Path(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")) / "worktrees" / worktree.name
+
+def verify_worktree(repo: Path, worktree: Path) -> None:
+    """Report an agent that repointed the worktree's ``.git`` file. The file is only read,
+    never used: foreman's own git commands name the git dir explicitly (``worktree_git``)."""
+    expected = _admin_dir(repo, worktree)
     link = worktree / ".git"
     text = link.read_text().strip() if link.is_file() and not link.is_symlink() else ""
     if not text.startswith("gitdir: ") or Path(text.removeprefix("gitdir: ")).resolve() != expected.resolve():
         raise WorktreeTampered(f"{link} no longer points to {expected}")
-    actual = Path(git(worktree, "rev-parse", "--path-format=absolute", "--git-dir"))
-    top = Path(git(worktree, "rev-parse", "--show-toplevel"))
-    if actual.resolve() != expected.resolve() or top.resolve() != worktree.resolve():
-        raise WorktreeTampered(f"git in {worktree} resolves to {actual} (top level {top})")
+
+
+def worktree_git(repo: Path, worktree: Path, *args: str) -> str:
+    """Run git on ``worktree`` with its git dir given explicitly, so its ``.git`` file is never read."""
+    return git(worktree, f"--git-dir={_admin_dir(repo, worktree)}", f"--work-tree={worktree}", *args)
 
 
 def commit_all(repo: Path, worktree: Path, message: str) -> str:
     """Commit everything in the worktree, including untracked files; returns the commit SHA."""
     verify_worktree(repo, worktree)
-    git(worktree, "add", "-A")
-    git(worktree, *_IDENTITY, "commit", "--quiet", "--no-verify", "--allow-empty", "-m", message)
-    return git(worktree, "rev-parse", "HEAD")
+    # Bytecode caches are never part of a change (task repos may have no .gitignore).
+    worktree_git(repo, worktree, "add", "-A", "--", ".", ":(exclude,glob)**/__pycache__/**", ":(exclude,glob)**/*.pyc")
+    worktree_git(repo, worktree, *_IDENTITY, "commit", "--quiet", "--no-verify", "--allow-empty", "-m", message)
+    return worktree_git(repo, worktree, "rev-parse", "HEAD")
 
 
 def diff(repo: Path, base: str, head: str) -> str:

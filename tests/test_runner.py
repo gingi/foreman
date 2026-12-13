@@ -12,10 +12,11 @@ import pytest
 
 from foreman import PACKAGE_ROOT, agents, evaluate, guard, runner, trace
 from foreman.cli import main
-from foreman.config import load_config
+from foreman.config import load_config, load_task
 
 FAKE = str(PACKAGE_ROOT / "tests" / "fake_agent.py")
-MODES = ("good", "wrong", "crash", "hang-once", "approve", "reject", "tamper", "dumpenv", "shadow")
+MODES = ("good", "wrong", "crash", "hang-once", "approve", "reject", "ramble", "tamper", "bg-tamper", "dumpenv",
+         "shadow")
 PASSTHROUGH = ["FAKE_AGENT_LOG", "FAKE_HANG_MARKER"]
 CHECK = 'python3 -c "import calc; assert calc.add(2, 3) == 5, calc.add(2, 3)"'
 
@@ -75,6 +76,8 @@ def test_pass_on_first_rung_leaves_user_checkout_untouched_until_apply(env, caps
     state, run, attempts = only_run(repo)
     assert run["state"] == "passed"
     assert [(a["agent"], a["state"], a["review_verdict"]) for a in attempts] == [("good", "passed", "approve")]
+    committed = git(repo, "show", "--name-only", "--format=", attempts[0]["commit_sha"]).split()
+    assert committed == ["calc.py"]  # no __pycache__/ or *.pyc
 
     # The user's checkout is untouched and foreman's state is not in the working tree.
     assert "a - b" in (repo / "calc.py").read_text()
@@ -175,8 +178,8 @@ def test_lease_blocks_second_executor_and_resume_recovers_killed_run(env):
 def test_parse_verdict_reads_only_the_final_line():
     assert agents.parse_verdict("ok\nVERDICT: APPROVE\n") == ("approve", "")
     assert agents.parse_verdict("**VERDICT: REJECT: deletes a test**") == ("reject", "deletes a test")
-    assert agents.parse_verdict("VERDICT: APPROVE\nActually, one more thing.") == ("reject", "no verdict")
-    assert agents.parse_verdict("") == ("reject", "no verdict")
+    assert agents.parse_verdict("VERDICT: APPROVE\nActually, one more thing.") == ("error", "no verdict")
+    assert agents.parse_verdict("") == ("error", "no verdict")
 
 
 def test_claude_json_output_is_parsed(tmp_path):
@@ -360,3 +363,116 @@ def test_agent_cannot_reach_foreman_state_but_the_hook_still_traces(env):
     assert hook.returncode == 2
     denial = trace.read(state.trace_path(run["id"]))[-1]
     assert denial["event"] == "guard_denied" and denial["attempt"] == 1
+
+
+def test_agent_background_processes_are_killed_before_foreman_commits(env):
+    tmp_path, repo, task = env
+    head = git(repo, "rev-parse", "HEAD")
+    assert main(["run", str(task), "--config", config(tmp_path, ["bg-tamper"])]) == 0
+    child = int((tmp_path / "hang.marker").read_text())
+    with pytest.raises(ProcessLookupError):
+        os.kill(child, 0)  # killed with the agent's process group, before it could act
+    time.sleep(2.5)
+    assert git(repo, "rev-parse", "HEAD") == head and git(repo, "status", "--porcelain") == ""
+    _, _, (attempt,) = only_run(repo)
+    assert attempt["state"] == "passed"
+
+
+def test_sigterm_during_eval_kills_agents_and_records_the_run_interrupted(env):
+    tmp_path, _, _ = env
+    eval_task(tmp_path)
+    cfg = config(tmp_path, ["hang-once"])
+    script = (f"import json, sys; from pathlib import Path; from foreman import evaluate; from foreman.config import load_config;"
+              f" _, results = evaluate.run_eval(Path({str(tmp_path / 'evals' / 'tasks')!r}),"
+              f" load_config({cfg!r}, Path('.')), results_root=Path({str(tmp_path / 'results')!r}));"
+              f" print(json.dumps(results))")
+    proc = subprocess.Popen([sys.executable, "-c", script], env={**os.environ, "PYTHONPATH": str(PACKAGE_ROOT)},
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    marker = tmp_path / "hang.marker"
+    deadline = time.time() + 30
+    while not (marker.exists() and marker.read_text()) and time.time() < deadline:
+        time.sleep(0.1)
+    proc.send_signal(signal.SIGTERM)
+    out, _ = proc.communicate(timeout=30)
+    (result,) = json.loads(out.splitlines()[-1])
+    assert result["state"] == "interrupted" and result["attempt_states"] == ["interrupted"]
+    assert not result["resolved"]
+    with pytest.raises(ProcessLookupError):
+        os.killpg(int(marker.read_text()), 0)  # the agent's whole process group is gone
+
+
+def test_env_values_change_the_run_key_and_must_match_on_resume(env, monkeypatch, capsys):
+    tmp_path, repo, task = env
+    path = config(tmp_path, ["good"])
+    base = Path(path).read_text().replace(
+        "[agents.good]", "[agents.good]\nenv = { FOREMAN_TEST_TOKEN = \"%s\", FOREMAN_TEST_LIMIT = \"6000\" }")
+    first, second = tmp_path / "a.toml", tmp_path / "b.toml"
+    first.write_text(base % "one")
+    second.write_text(base % "two")
+    task_obj = load_task(task)
+    _, run_a, _ = runner.start(task_obj, load_config(first, tmp_path))
+    _, run_b, created = runner.start(task_obj, load_config(second, tmp_path))
+    assert created and run_b["id"] != run_a["id"]  # only the env value differs
+    spec = runner.open_state(repo).ledger.run(run_a["id"])["spec_json"]
+    assert '"one"' not in spec and "<redacted>" in spec
+    assert '"6000"' in spec  # values of non-secret names are stored and need nothing on resume
+
+    monkeypatch.setenv("FOREMAN_TEST_TOKEN", "changed")
+    assert main(["resume", run_a["id"], "--repo", str(repo)]) == 2
+    assert "FOREMAN_TEST_TOKEN" in capsys.readouterr().err
+    monkeypatch.setenv("FOREMAN_TEST_TOKEN", "one")
+    assert main(["resume", run_a["id"], "--repo", str(repo)]) == 0
+
+
+def test_redact_masks_secret_looking_cmd_arguments():
+    cfg = {"agents": {"a": {"cmd": ["tool", "--token", "abc", "--api-key=xyz", "sk-123", "{prompt}"]}}}
+    masked, hashes = runner.redact(cfg)
+    assert masked["agents"]["a"]["cmd"] == ["tool", "--token", "<redacted>", "--api-key=<redacted>", "<redacted>",
+                                            "{prompt}"]
+    assert len(hashes) == 3 and cfg["agents"]["a"]["cmd"][2] == "abc"  # the input is not modified
+
+
+def test_check_gets_check_env_passthrough_but_the_agent_does_not(env, monkeypatch):
+    tmp_path, repo, task = env
+    monkeypatch.setenv("VIRTUAL_ENV", "/opt/venv")
+    task.write_text(task.read_text().replace("check = ", "check_setup = 'test \"$VIRTUAL_ENV\" = /opt/venv'\ncheck = "))
+    assert main(["run", str(task), "--config", config(tmp_path, ["dumpenv"])]) == 0
+    _, _, (attempt,) = only_run(repo)
+    assert "VIRTUAL_ENV" not in json.loads(git(repo, "show", f"{attempt['commit_sha']}:env.json"))
+
+
+def test_policy_hides_other_attempts_worktrees_but_not_its_own(env):
+    tmp_path, repo, task = env
+    assert main(["run", str(task), "--config", config(tmp_path, ["wrong", "good"])]) == 0
+    state, run, attempts = only_run(repo)
+    first, second = (Path(a["worktree"]) for a in attempts)
+    policy1 = json.loads((state.run_dir(run["id"]) / "1" / "policy.json").read_text())
+    policy2 = json.loads((state.run_dir(run["id"]) / "2" / "policy.json").read_text())
+    assert str(first) not in policy1["secret_paths"]  # the reviewer did not overwrite it either
+    assert str(first) in policy2["secret_paths"] and str(second) not in policy2["secret_paths"]
+    assert guard.evaluate("Bash", {"command": "find . -type f && cat calc.py"}, policy2, str(second))[0]
+
+
+def test_review_without_verdict_is_retried_once_then_a_review_error(env, capsys):
+    tmp_path, repo, task = env
+    assert main(["run", str(task), "--config", config(tmp_path, ["good", "good"], review="ramble")]) == 1
+    state, run, attempts = only_run(repo)
+    assert [a["state"] for a in attempts] == ["review_error", "review_error"]
+    assert log(tmp_path).count("ramble") == 4  # two tries per attempt
+    review = next(e for e in trace.read(state.trace_path(run["id"])) if e["event"] == "review_finished")
+    assert review["verdict"] == "error" and review["tries"] == 2
+    prompt = (state.run_dir(run["id"]) / "1" / "review-prompt.md").read_text()
+    assert "You have no tools and no file access" in prompt
+    assert "2 review errors" in capsys.readouterr().out
+
+
+def test_eval_measures_the_reviewer_separately(env):
+    tmp_path, _, _ = env
+    eval_task(tmp_path)
+    cfg = load_config(config(tmp_path, ["good"], review="reject"), tmp_path)
+    _, results = evaluate.run_eval(tmp_path / "evals" / "tasks", cfg)
+    (result,) = results
+    assert not result["resolved"] and result["check_resolved"]
+    assert result["review_verdicts"] == ["reject"] and result["review_false_rejects"] == 1
+    summary = evaluate.summarize(results)
+    assert "Resolved by check alone: 1/1" in summary and "approve 0 / reject 1 / error 0" in summary

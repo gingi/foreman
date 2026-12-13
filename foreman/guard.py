@@ -18,6 +18,9 @@ limits the filesystem and network. The guard sits on top of that as defense in
 depth against prompt injection and careless agents. It matches strings, and a
 determined model can evade string matching. Known gaps include:
 
+* Inline interpreter code is checked by heuristics: network library names, and
+  a file read/write/delete call combined with a home-directory, secret, or
+  ledger reference. Paths built from encoded or computed pieces get through.
 * Code written to a file and then executed (``python script.py``,
   ``bash script.sh``, ``make``, test runners) is not inspected. Only inline
   ``-c``/``-e`` code and heredocs fed to interpreters are scanned.
@@ -106,6 +109,8 @@ DEFAULT_POLICY: dict = {
         "git remote set-url",
         "git update-ref",
         "git branch -D",
+        "git branch -d",
+        "git branch --delete",
         "git branch -f",
         "git branch --force",
         "git branch -M",
@@ -141,6 +146,13 @@ DEFAULT_POLICY: dict = {
         "gcloud",
         "kubectl",
         "twine",
+        # DNS lookups can carry data out in the query name.
+        "dig",
+        "nslookup",
+        "host",
+        "drill",
+        "delv",
+        "resolvectl query",
     ],
     "allow_hosts": [],
     "allow_web": False,
@@ -157,6 +169,21 @@ _NETWORK_CODE_RE = re.compile(
     r"dgram|child_process|LWP|IO::Socket|Net::|open-uri|TCPSocket|curl_exec|fsockopen|"
     r"https?://)"
 )
+# Heuristic for inline interpreter code: a file read/write/delete call plus a reference to
+# the home directory or a secret/state name. Easy to evade; it catches the obvious forms.
+_CODE_FILE_ACCESS_RE = re.compile(
+    r"\bopen\s*\(|write_text|write_bytes|read_text|read_bytes|writeFile|appendFile|readFile|"
+    r"os\.remove|unlink|shutil\.rmtree|rmSync|sqlite3\.connect|File\.(read|write|open)"
+)
+_CODE_PRIVATE_RE = re.compile(
+    r"['\"]~[/'\"]|\$HOME|homedir|Path\.home|expanduser|getenv\(\s*['\"]HOME|environ\b.{0,8}HOME|ENV\[['\"]HOME|"
+    r"\.ssh|\.aws|\.azure|\.gnupg|\.kube|\.netrc|\.git-credentials|credentials|\bid_(rsa|dsa|ecdsa|ed25519)|state\.db"
+)
+# Programs that read files; with one of them present, a secret name used as a separate token is denied.
+_FILE_READERS = {
+    "cat", "tac", "less", "more", "head", "tail", "nl", "base64", "base32", "xxd", "od", "hexdump", "strings",
+    "cp", "tar", "zip", "grep", "egrep", "fgrep", "rg", "sed", "awk", "dd", "sort", "uniq", "cut", "tr", "diff", "cmp", "file", "stat",
+}  # fmt: skip
 _UNSAFE_GIT_CONFIG_RE = re.compile(r"(?i)alias\.|sshcommand|hookspath|fsmonitor|askpass|credential|proxy|^url\.|\.url=|pager|editor")
 _ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _KEYWORDS = {"!", "{", "}", "if", "then", "else", "elif", "fi", "do", "done", "while", "until", "time", "esac", "coproc"}
@@ -530,6 +557,13 @@ def _unwrap(argv: list[str]) -> list[str]:
             if arg == "--":
                 i += 1
                 break
+            if name == "env" and (arg in ("-S", "--split-string") or arg.startswith(("-S", "--split-string="))):
+                # env -S 'cmd args' runs a command line given as one string: check it as shell code.
+                if arg in ("-S", "--split-string"):
+                    inline, rest = (argv[i + 1] if i + 1 < len(argv) else ""), argv[i + 2 :]
+                else:
+                    inline, rest = (arg.split("=", 1)[1] if arg.startswith("--") else arg[2:]), argv[i + 1 :]
+                return ["eval", inline, *rest]
             if arg in value_opts:
                 i += 2
             elif (arg.startswith("-") and arg != "-") or (name == "env" and _ASSIGNMENT_RE.match(arg)):
@@ -632,12 +666,16 @@ def _check_git(args: list[str], base: str, ctx: _Context) -> list[str]:
         branch = _git_head_branch(ctx.worktree)
         if branch is None or not branch.startswith(ctx.policy.get("own_branch_prefix", "foreman/")):
             raise Denied("git_reset_hard", f"git reset --hard while on {branch or 'an unknown branch'}")
-    if sub == "switch":
-        raise Denied("git_branch_change", "git switch")
+    # Creating a new local branch is fine; switching to or resetting an existing one is not.
+    creates = bool(sub_args) and (sub_args[0] in ("-c", "--create") or sub_args[0].startswith("--create="))
+    if sub == "switch" and not creates:
+        raise Denied("git_branch_change", "git switch to an existing branch")
     if sub == "checkout" and "--" not in sub_args:
         options, operands = _operands(sub_args)
-        if any(o in ("-b", "-B", "--orphan", "--detach") for o in options):
-            raise Denied("git_branch_change", "git checkout of a branch")
+        if any(o in ("-B", "--orphan", "--detach") for o in options):
+            raise Denied("git_branch_change", "git checkout that resets or detaches a branch")
+        if "-b" in options:
+            operands = []  # the new branch name and its start point
         for operand in operands:
             path = _absolute(operand, base, ctx)
             if path is None or not os.path.lexists(path):
@@ -685,6 +723,10 @@ def _check_segment(seg: _Segment, base: str, bodies: list[str], ctx: _Context, d
     git_args: list[str] | None = None
     if prog == "git":
         git_args = _check_git(args, base, ctx)
+    if (prog == "alias" and any("=" in a for a in args)) or (prog == "shopt" and "expand_aliases" in args):
+        raise Denied("alias_definition", "aliases can hide the command that actually runs")
+    if prog == "sqlite3" and any("state.db" in a or _SUB in a for a in args):
+        raise Denied("foreman_state", "sqlite3 on foreman's run ledger (or a computed database path)")
     match_argv = ["git"] + git_args if git_args is not None else argv
     for entry in ctx.policy.get("deny_commands", []):
         if _matches_prefix(match_argv, entry.split()):
@@ -707,8 +749,10 @@ def _check_segment(seg: _Segment, base: str, bodies: list[str], ctx: _Context, d
             for source in sources:
                 if _NETWORK_CODE_RE.search(source):
                     raise Denied("network_egress", f"{prog} code that opens network connections")
+                if _CODE_FILE_ACCESS_RE.search(source) and _code_mentions_private_place(source, ctx):
+                    raise Denied("inline_code_file_access", f"{prog} code that opens files in home, secret, or state locations")
 
-    if prog in ctx.policy.get("egress_commands", []):
+    if any(_matches_prefix(argv, entry.split()) for entry in ctx.policy.get("egress_commands", [])):
         options, operands = _operands(args)
         remote = prog != "rsync" or bool(_hosts(operands))
         if remote and not _egress_allowed(args, ctx):
@@ -792,6 +836,41 @@ def _secret_mentions(command: str, ctx: _Context) -> str | None:
     return None
 
 
+def _secret_fragments(ctx: _Context) -> set[str]:
+    """Distinctive secret names: well-known secret directories, plus the final component of each
+    ``secret_paths`` entry when it is a hidden or ``id_`` name. Parent components are not used:
+    they are ordinary directories (``.git``, ``.config``) that appear in normal commands."""
+    names = {".ssh", ".aws", ".azure", ".gnupg", ".netrc", ".git-credentials"}
+    for path in ctx.policy.get("secret_paths", []):
+        name = os.path.basename(os.path.normpath(path))
+        if name.startswith(("id_", ".")) and name not in (".", "..", ".git", ".config"):
+            names.add(name)
+    return names
+
+
+def _code_mentions_private_place(code: str, ctx: _Context) -> bool:
+    if _CODE_PRIVATE_RE.search(code) or any(name in code for name in _secret_fragments(ctx)):
+        return True
+    # A literal absolute path under the home directory that is not in the worktree.
+    start = code.find(ctx.home + os.sep)
+    while start >= 0:
+        if not code.startswith(ctx.worktree, start):
+            return True
+        start = code.find(ctx.home + os.sep, start + 1)
+    return False
+
+
+def _split_secret_fragments(tokens: list[tuple[str, str]], segments: list[_Segment], ctx: _Context) -> None:
+    """Deny a secret name used as a separate token (``d=.ssh; cat ~/$d/key``) when the command reads files."""
+    if not any(os.path.basename((_unwrap(seg.argv) or [""])[0]) in _FILE_READERS for seg in segments):
+        return
+    names = _secret_fragments(ctx)
+    for kind, text in tokens:
+        hit = next((piece for piece in re.split(r"[=/,:]", text) if piece in names), None) if kind == "word" else None
+        if hit:
+            raise Denied("read_secret_path", f"command reads files and names {hit}")
+
+
 def _check_bash(command: str, ctx: _Context, depth: int = 0, base: str | None = None) -> None:
     if depth > _MAX_DEPTH:
         raise Denied("unparseable_command", "command nesting is too deep")
@@ -817,6 +896,7 @@ def _check_bash(command: str, ctx: _Context, depth: int = 0, base: str | None = 
             if fetched or (_inline_code(args) is None and all(a.startswith("-") for a in args)):
                 raise Denied("pipe_to_shell", f"piped input run as code by {prog}")
         fetched = fetched or prog in egress
+    _split_secret_fragments(tokens, segments, ctx)
     for seg in segments:
         base = _check_segment(seg, base, bodies, ctx, depth)
 
