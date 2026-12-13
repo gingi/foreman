@@ -77,7 +77,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
     from foreman import evaluate
 
     config = load_config(args.config, Path.cwd())
-    out_path, results = evaluate.run_eval(Path(args.tasks_dir), config, repeat=args.repeat, jobs=args.jobs)
+    out_path, results = evaluate.run_eval(Path(args.tasks_dir), config, repeat=args.repeat, jobs=args.jobs,
+                                             only=args.tasks)
     print(evaluate.summarize(results))
     print(f"\nResults: {out_path}")
     return 0
@@ -127,6 +128,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--config", help="foreman.toml (default: ./foreman.toml, else built-in ladder)")
     p.add_argument("--repeat", type=int, default=1)
     p.add_argument("--jobs", type=int, default=1)
+    p.add_argument("--tasks", nargs="+", help="only these task ids")
     p.set_defaults(func=cmd_eval)
 
     p = sub.add_parser("guard", help="evaluate a tool call against the guard policy (see `foreman guard check -h`)",

@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS attempt (
     check_rc INTEGER,
     review_verdict TEXT,
     guard_denials INTEGER,
+    permission_denials INTEGER,
     failure TEXT,
     PRIMARY KEY (run_id, n)
 );

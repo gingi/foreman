@@ -79,8 +79,10 @@ Any CLI agent works: `cmd` placeholders are `{prompt}`, `{prompt_file}`, `{workt
 output. `env_passthrough` names variables to forward, read from the environment or else
 from the `env` block of `~/.claude/settings.json`; their values are never recorded.
 
-State lives in `<git common dir>/foreman/` (ledger `state.db`, `runs/<run>/` with the
-trace and per-attempt output, and `worktrees/`), so nothing appears in your working tree.
+The ledger (`state.db`) and `runs/<run>/` (trace and per-attempt output) live in
+`<git common dir>/foreman/`, so nothing appears in your working tree. Attempt worktrees live
+in `${XDG_STATE_HOME:-~/.local/state}/foreman/worktrees/<repo-id>/`, outside `.git`, because
+agents such as Claude Code refuse to edit files under a `.git` directory.
 
 ## Tests
 

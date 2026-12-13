@@ -64,6 +64,8 @@ def _event_lines(e: dict[str, Any]) -> list[str]:
             return [f"{_clock(e['ts'])}  {text}", f"{'':12}! {e['error'][:300]}"]
     elif kind == "guard_denied":
         text = f"{tag}GUARD DENIED {e.get('tool')}: {str(e.get('input_summary', ''))[:120]} (rule: {e.get('rule')})"
+    elif kind == "agent_permission_denied":
+        text = f"{tag}permission denied by the agent itself {e.get('tool')}: {str(e.get('input_summary', ''))[:120]}"
     elif kind == "check_finished":
         verdict = "passed" if e.get("rc") == 0 else f"FAILED (rc={e.get('rc')})"
         lines = [f"{_clock(e['ts'])}  {tag}check {verdict}"]
@@ -97,6 +99,7 @@ def show(state: State, run_id: str) -> str:
     attempts = state.ledger.attempts(run_id)
     events = trace.read(state.trace_path(run_id))  # file order is chronological
     denials = sum(1 for e in events if e["event"] == "guard_denied")
+    other = sum(1 for e in events if e["event"] == "agent_permission_denied")
     lines = [
         f"Run {run_id}  task {run['task_id']}  state {run['state'].upper()}",
         f"Base {run['base_sha'][:10]}  created {_clock(run['created_at'], date=True)}",
@@ -107,7 +110,7 @@ def show(state: State, run_id: str) -> str:
     lines += ["", "Attempts:"]
     for a in attempts:
         lines.append(f"  #{a['n']} {a['agent']:<20} {a['state']:<13} {_money(a['cost_usd']):>9}  {a['branch']}")
-    lines += ["", f"Total cost {_money(_total_cost(attempts))}, {len(attempts)} attempts, {denials} guard denials."]
+    lines += ["", f"Total cost {_money(_total_cost(attempts))}, {len(attempts)} attempts, {denials} guard denials, {other} other permission denials."]
     hint = {
         "passed": f"Review with `foreman apply {run_id} --patch`; merge with `foreman apply {run_id}`.",
         "failed": f"Every rung failed. Agent and check output: {state.run_dir(run_id)}",

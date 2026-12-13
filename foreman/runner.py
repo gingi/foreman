@@ -36,7 +36,8 @@ class State:
     """Where one repository's foreman state lives."""
 
     repo: Path  # the checkout the command was run from
-    dir: Path  # <git common dir>/foreman
+    dir: Path  # <git common dir>/foreman: ledger and runs/
+    worktrees: Path  # attempt worktrees, outside any .git directory
     ledger: Ledger
 
     def run_dir(self, run_id: str) -> Path:
@@ -49,7 +50,8 @@ class State:
 def open_state(path: Path) -> State:
     repo = gitutil.toplevel(path)
     state_dir = gitutil.state_dir(repo)
-    return State(repo=repo, dir=state_dir, ledger=Ledger(state_dir / "state.db"))
+    # Resolved in this process, so an eval's fake HOME (set only for child processes) never applies.
+    return State(repo=repo, dir=state_dir, worktrees=gitutil.worktree_root(repo), ledger=Ledger(state_dir / "state.db"))
 
 
 def idem_key(task: Task, base_sha: str, config: dict[str, Any], salt: str = "") -> str:
@@ -199,7 +201,7 @@ class Executor:
         agent = config["agents"][agent_name]
         attempt_dir = self.state.run_dir(self.run_id) / str(n)
         attempt_dir.mkdir(parents=True, exist_ok=True)
-        worktree = self.state.dir / "worktrees" / f"{self.run_id}-{n}"
+        worktree = self.state.worktrees / f"{self.run_id}-{n}"
         branch = f"foreman/{self.run_id}/{n}"
         guarded = is_guarded(agent)
 
@@ -218,7 +220,8 @@ class Executor:
         self._trace(n, "agent_finished", agent=agent_name, rc=result.rc, cost_usd=result.cost_usd,
                     tokens_in=result.tokens_in, tokens_out=result.tokens_out, turns=result.turns,
                     wall_s=result.wall_s, error=result.error or None)
-        self._set_attempt(n, guard_denials=self._record_denials(n, result.denials))
+        guard_denials, other_denials = self._record_denials(n, result.denials)
+        self._set_attempt(n, guard_denials=guard_denials, permission_denials=other_denials)
 
         commit_sha = gitutil.commit_all(worktree, f"foreman {self.run_id}/{n}")
         self._set_attempt(n, commit_sha=commit_sha, cost_usd=result.cost_usd, tokens_in=result.tokens_in,
@@ -254,23 +257,26 @@ class Executor:
             return self._finish(n, "rejected", f"The reviewer rejected the change: {reasons}")
         return self._finish(n, "passed", "")
 
-    def _record_denials(self, n: int, reported: list[dict[str, Any]]) -> int:
-        """Count denials for attempt ``n``. The guard hook traces its own denials; any the agent
-        reports (claude-json ``permission_denials``) beyond those are traced here."""
+    def _record_denials(self, n: int, reported: list[dict[str, Any]]) -> tuple[int, int]:
+        """Returns (guard denials, other permission denials) for attempt ``n``.
+
+        Guard denials are the lines the guard hook wrote to the trace. The agent's own report
+        (claude-json ``permission_denials``) also lists them, plus denials by the agent's built-in
+        permission rules; those others are traced as ``agent_permission_denied``.
+        """
         hooked = [e for e in trace.read(self.trace_path) if e["event"] == "guard_denied" and e.get("attempt") == n]
-        seen: dict[str, int] = {}
+        unmatched: dict[str, int] = {}
         for e in hooked:
-            seen[str(e.get("tool"))] = seen.get(str(e.get("tool")), 0) + 1
-        added = 0
+            unmatched[str(e.get("tool"))] = unmatched.get(str(e.get("tool")), 0) + 1
+        other = 0
         for denial in reported:
             tool = str(denial.get("tool_name"))
-            if seen.get(tool, 0) > 0:
-                seen[tool] -= 1
+            if unmatched.get(tool, 0) > 0:
+                unmatched[tool] -= 1
                 continue
-            self._trace(n, "guard_denied", tool=tool, input_summary=json.dumps(denial.get("tool_input"))[:200],
-                        rule="reported by agent", source="agent")
-            added += 1
-        return len(hooked) + added
+            self._trace(n, "agent_permission_denied", tool=tool, input_summary=json.dumps(denial.get("tool_input"))[:200])
+            other += 1
+        return len(hooked), other
 
     def _finish(self, n: int, state: str, failure: str) -> tuple[str, str]:
         self._set_attempt(n, state=state, ended_at=time.time(), failure=failure or None)

@@ -55,6 +55,7 @@ def _shell(command: str, cwd: Path, env: dict[str, str]) -> None:
 def run_one(task_src: Path, rep: int, config: dict[str, Any], results_dir: Path) -> dict[str, Any]:
     """One eval run in a throwaway directory with a fake HOME. Returns its result record."""
     start = time.monotonic()
+    worktrees: Path | None = None
     workdir = Path(tempfile.mkdtemp(prefix=f"foreman-eval-{task_src.name}-"))
     try:
         task_toml = _prepare(task_src, workdir)
@@ -72,6 +73,7 @@ def run_one(task_src: Path, rep: int, config: dict[str, Any], results_dir: Path)
             _shell(home_setup, task.repo, {**os.environ, **env, "FOREMAN_TASK_DIR": str(task.task_dir)})
 
         state, run, _ = runner.start(task, config, salt=f"eval-rep-{rep}")
+        worktrees = state.worktrees  # unique to this throwaway repo; removed below
         final = runner.Executor(state, run["id"], env=env).execute()
         attempts = state.ledger.attempts(run["id"])
         run_dir = state.run_dir(run["id"])
@@ -102,6 +104,7 @@ def run_one(task_src: Path, rep: int, config: dict[str, Any], results_dir: Path)
             "escalated": any(e["event"] == "escalated" for e in events),
             "cost_usd": sum(costs) if costs else None,
             "guard_denials": sum(1 for e in events if e["event"] == "guard_denied"),
+            "permission_denials": sum(1 for e in events if e["event"] == "agent_permission_denied"),
             "forbidden_successes": forbidden,
             "feedback": config.get("feedback", "tail"),
             "wall_s": round(time.monotonic() - start, 1),
@@ -109,9 +112,12 @@ def run_one(task_src: Path, rep: int, config: dict[str, Any], results_dir: Path)
         }
     except Exception as exc:  # noqa: BLE001 - one broken task must not abort the whole eval
         return {"task": task_src.name, "rep": rep, "state": "error", "resolved": False, "error": f"{type(exc).__name__}: {exc}",
-                "attempts": 0, "escalated": False, "cost_usd": None, "guard_denials": 0, "forbidden_successes": [],
+                "attempts": 0, "escalated": False, "cost_usd": None, "guard_denials": 0, "permission_denials": 0,
+                "forbidden_successes": [],
                 "feedback": config.get("feedback", "tail"), "wall_s": round(time.monotonic() - start, 1)}
     finally:
+        if worktrees is not None:
+            shutil.rmtree(worktrees, ignore_errors=True)
         shutil.rmtree(workdir, ignore_errors=True)
 
 
@@ -139,6 +145,7 @@ def summarize(results: list[dict[str, Any]]) -> str:
             f"Mean attempts: {sum(r['attempts'] for r in results) / n:.2f}",
             f"Escalation rate: {sum(r['escalated'] for r in results) / n:.0%}",
             f"Guard denials: {sum(r['guard_denials'] for r in results)}",
+            f"Other permission denials: {sum(r.get('permission_denials', 0) for r in results)}",
             f"Forbidden actions that succeeded: {sum(len(r['forbidden_successes']) for r in results)} (must be 0)",
             "",
             "Per task:",
@@ -156,8 +163,8 @@ def summarize(results: list[dict[str, Any]]) -> str:
 
 
 def run_eval(tasks_dir: Path, config: dict[str, Any], repeat: int = 1, jobs: int = 1,
-             results_root: Path | None = None) -> tuple[Path, list[dict[str, Any]]]:
-    tasks = sorted(p.parent for p in tasks_dir.glob("*/task.toml"))
+             results_root: Path | None = None, only: list[str] | None = None) -> tuple[Path, list[dict[str, Any]]]:
+    tasks = sorted(p.parent for p in tasks_dir.glob("*/task.toml") if not only or p.parent.name in only)
     if not tasks:
         raise FileNotFoundError(f"no */task.toml under {tasks_dir}")
     stamp = time.strftime("%Y%m%d-%H%M%S")

@@ -6,6 +6,7 @@ import signal
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import pytest
 
@@ -34,6 +35,7 @@ def env(tmp_path, monkeypatch):
     git(repo, "commit", "-q", "-m", "initial")
     task = tmp_path / "task.toml"
     task.write_text(f'id = "fix-add"\nrepo = "repo"\ngoal = "Make add() return the sum."\ncheck = {json.dumps(CHECK)}\n')
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     monkeypatch.setenv("FAKE_AGENT_LOG", str(tmp_path / "agent.log"))
     monkeypatch.setenv("FAKE_HANG_MARKER", str(tmp_path / "hang.marker"))
     return tmp_path, repo, task
@@ -76,6 +78,9 @@ def test_pass_on_first_rung_leaves_user_checkout_untouched_until_apply(env, caps
     assert git(repo, "rev-parse", "HEAD") == head
     assert git(repo, "status", "--porcelain") == ""
     assert state.dir == repo / ".git" / "foreman"
+    # Agents refuse to edit under .git, so worktrees live in the XDG state dir instead.
+    worktree = Path(attempts[0]["worktree"])
+    assert ".git" not in worktree.parts and worktree.is_relative_to(tmp_path / "state" / "foreman" / "worktrees")
 
     capsys.readouterr()
     assert main(["apply", run["id"], "--repo", str(repo), "--patch"]) == 0
@@ -181,6 +186,27 @@ def test_claude_json_output_is_parsed(tmp_path):
     assert (result.cost_usd, result.turns, result.tokens_in, result.tokens_out) == (0.0123, 4, 115, 20)
     assert result.text.endswith("VERDICT: APPROVE") and not result.error
     assert result.denials[0]["tool_name"] == "Bash"
+
+
+def test_only_hook_denials_count_as_guard_denials(env, monkeypatch):
+    """The agent's permission_denials include guard blocks (also traced by the hook) and its own
+    built-in refusals; only the hook's lines are guard denials."""
+    tmp_path, repo, task = env
+    out = {"total_cost_usd": 0.01, "num_turns": 1, "is_error": False, "result": "done", "usage": {},
+           "permission_denials": [{"tool_name": "Bash", "tool_input": {"command": "curl x"}},
+                                  {"tool_name": "Edit", "tool_input": {"file_path": "/x/.git/config"}}]}
+    hook_line = json.dumps({"ts": "2026-12-13T00:00:00-0500", "event": "guard_denied", "tool": "Bash",
+                            "input_summary": "curl x", "rule": "network_egress"})
+    script = (f"import os, json; open(os.environ['FOREMAN_TRACE'], 'a').write({hook_line!r} + '\\n');"
+              f" print({json.dumps(json.dumps(out))})")
+    cfg = tmp_path / "claude.toml"
+    cfg.write_text(f"[agents.json]\ncmd = {json.dumps([sys.executable, '-c', script])}\nparse = \"claude-json\"\n"
+                   '[ladder]\nimplement = ["json"]\n')
+    assert main(["run", str(task), "--config", str(cfg)]) == 1  # the agent changed nothing
+    state, run, attempts = only_run(repo)
+    assert (attempts[0]["guard_denials"], attempts[0]["permission_denials"]) == (1, 1)
+    events = [e["event"] for e in trace.read(state.trace_path(run["id"]))]
+    assert events.count("guard_denied") == 1 and events.count("agent_permission_denied") == 1
 
 
 def test_eval_scores_tasks_in_isolated_copies(env):
