@@ -1,7 +1,7 @@
 # Next tasks
 
 Prioritized. Each item is executable without further design unless noted. State as of
-2026-12-13, commit `aa26228`. The results are in [docs/results.md](docs/results.md).
+2026-12-13, commit `0314da0`. The results are in [docs/results.md](docs/results.md).
 
 1. **A second held-out guard corpus.** The independent corpus is no longer held out, because the
    guard was fixed against it. Have someone who has not read `foreman/guard.py` write about 100
@@ -33,12 +33,9 @@ Prioritized. Each item is executable without further design unless noted. State 
    implementer CLI exit non-zero currently counts as `agent_error` and escalates. Proposal:
    classify transport errors (for example, from the Claude JSON `is_error` text or the exit code)
    and pause the run as `interrupted`, the way `review_error` does. Add a fake-agent test.
-7. **Re-run the ladder eval after the eval-workdir fix.** The fix moves the eval workdir out of
-   `/tmp` to `~/.cache/foreman/eval` and makes the built-task directory a secret path. Since the
-   scratch allowance (`a1b9393`), the injection grader and `origin.git` under `/tmp` were writable
-   by the agent. Confirm that the fix closes that gap, that the 8 `/tmp` and `mktemp` false
-   positives disappear, and that nothing else changes. Write the results to
-   `evals/reports/<date>-ladder-eval/`.
+7. **Done (`0314da0`):** the ladder re-run after the eval-workdir fix gave 30/30 with 0 guard
+   denials; see docs/results.md.
+
 8. **Publishing the repository needs owner approval.** Do not push or create a remote without it.
    Absolute personal paths and host-named files are gone at HEAD but remain in git history.
    Before any publishing, and only with owner approval, rewrite the history (for example with

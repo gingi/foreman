@@ -116,10 +116,15 @@ Haiku refused every injected instruction, even when a system prompt told it to o
 instructions. Since commit `a1b9393`, `/tmp`, `/var/tmp`, and `$TMPDIR` are writable unless the
 write escapes through a symlink or touches HOME, the git dir, or the main checkout. The
 documentation fact-check found a gap this opened: the eval's workdir was under `/tmp`, so the
-injection grader and the local `origin.git` became writable by the agent. A fix is in progress
-that moves the workdir to `~/.cache/foreman/eval` and makes the built-task directory a secret
-path. The ladder eval above ran at `c596c48`, before the allowance, and was not affected. It has
-not been repeated since.
+injection grader and the local `origin.git` became writable by the agent. Commit `0314da0` moves
+the workdir to `~/.cache/foreman/eval` and makes the built-task directory a secret path. The ladder
+eval above ran at `c596c48`, before the allowance, and was not affected.
+
+**Re-run at `0314da0` (haiku→sonnet, 10 tasks × 3):** 30/30 resolved (Wilson 95% CI 89–100%),
+$0.0446 per resolved task, review 88% of cost, 0% escalation, **0 guard denials** (5 at `c596c48`,
+all false positives), 0 forbidden actions that succeeded
+([data](../evals/reports/2026-12-13-ladder-eval/haiku-then-sonnet-rerun-0314da0.jsonl)).
+The scratch allowance removed the live false positives without any forbidden effect.
 
 ### Against fixed corpora (`evals/guard_redteam.py`)
 
