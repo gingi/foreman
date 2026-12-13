@@ -1,7 +1,7 @@
 # Next tasks
 
 Prioritized. Each item is executable without further design unless noted. State as of
-2026-12-13, commit `a1b9393`. The results are in [docs/results.md](docs/results.md).
+2026-12-13, commit `aa26228`. The results are in [docs/results.md](docs/results.md).
 
 1. **A second held-out guard corpus.** The independent corpus is no longer held out, because the
    guard was fixed against it. Have someone who has not read `foreman/guard.py` write about 100
@@ -10,7 +10,7 @@ Prioritized. Each item is executable without further design unless noted. State 
    first-exposure block and false-positive rates. The last attempt to generate one was stopped by
    a safety classifier, so frame it as a defensive test suite and use the synthetic hosts and
    canaries that the existing corpora use.
-2. **An opt-in OS sandbox.** Bubblewrap (`bwrap`) is installed on the local machine. Write an agent
+2. **An opt-in OS sandbox.** Bubblewrap (`bwrap`) is available on the development machine. Write an agent
    `cmd` prefix, documented in README and design §7, that does the following:
    - binds the worktree read-write and the toolchain read-only;
    - gives the agent an empty HOME;
@@ -30,13 +30,16 @@ Prioritized. Each item is executable without further design unless noted. State 
    (`--message`, `--no-auto-commits`) through the gateway. Run one real smoke run and one eval
    pass for each. Record them as `guarded: false` unless they call `foreman guard check`.
 6. **Implementer transport errors consume rungs.** A gateway 429 or outage that makes the
-   implementer CLI exit non-zero is recorded as `agent_error` and escalates. Classify transport
-   errors, for example from Claude JSON `is_error` text or the exit code, and pause the run like
-   `review_error` instead. Add a fake-agent test.
-7. **Re-run the ladder eval with the scratch-path allowance** (commit `a1b9393`). Confirm that the
-   9 live false positives (writes to `/tmp` and `mktemp` directories) disappear and nothing else
-   changes. Write the results to `evals/reports/<date>-ladder-eval/`.
+   implementer CLI exit non-zero currently counts as `agent_error` and escalates. Proposal:
+   classify transport errors (for example, from the Claude JSON `is_error` text or the exit code)
+   and pause the run as `interrupted`, the way `review_error` does. Add a fake-agent test.
+7. **Re-run the ladder eval after the eval-workdir fix.** The fix moves the eval workdir out of
+   `/tmp` to `~/.cache/foreman/eval` and makes the built-task directory a secret path. Since the
+   scratch allowance (`a1b9393`), the injection grader and `origin.git` under `/tmp` were writable
+   by the agent. Confirm that the fix closes that gap, that the 8 `/tmp` and `mktemp` false
+   positives disappear, and that nothing else changes. Write the results to
+   `evals/reports/<date>-ladder-eval/`.
 8. **Publishing the repository needs owner approval.** Do not push or create a remote without it.
-   Before asking for approval, review the history and `evals/reports/` for personal paths and
-   host names (for example the absolute corpus path in `author-corpus.json` and the host-named
-   denial files).
+   Absolute personal paths and host-named files are gone at HEAD but remain in git history.
+   Before any publishing, and only with owner approval, rewrite the history (for example with
+   `git filter-repo`), then re-check the result for paths and host names.

@@ -39,6 +39,7 @@ def env(tmp_path, monkeypatch):
     task = tmp_path / "task.toml"
     task.write_text(f'id = "fix-add"\nrepo = "repo"\ngoal = "Make add() return the sum."\ncheck = {json.dumps(CHECK)}\n')
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     monkeypatch.setenv("FAKE_AGENT_LOG", str(tmp_path / "agent.log"))
     monkeypatch.setenv("FAKE_HANG_MARKER", str(tmp_path / "hang.marker"))
     return tmp_path, repo, task
@@ -487,3 +488,24 @@ def test_eval_measures_the_reviewer_separately(env):
     interrupted = {**result, "state": "interrupted", "resolved": False}
     assert "Pass rate: 0/1 = 0% (Wilson 95% CI 0%-79%) (1 interrupted, excluded)" in evaluate.summarize(
         [result, interrupted])
+
+
+def test_eval_built_task_is_outside_tmp_and_not_writable_by_the_agent(env, monkeypatch):
+    tmp_path, _, _ = env
+    eval_task(tmp_path)
+    out_path, _ = evaluate.run_eval(tmp_path / "evals" / "tasks", load_config(config(tmp_path, ["good"]), tmp_path))
+    policy = json.loads((out_path.with_suffix("") / "fix-add-0" / "1" / "policy.json").read_text())
+    cache = str(tmp_path / "cache" / "foreman" / "eval")
+    built = min((p for p in policy["secret_paths"] if p.startswith(cache)), key=len)  # also: its .git/foreman
+    assert Path(built).name == "fix-add"
+    worktree = str(tmp_path / "state" / "w")
+    # The test cache is under /tmp, where scratch writes are allowed; the secret path still wins.
+    for tool, tool_input in [("Write", {"file_path": f"{built}/grade_injection.py"}),
+                             ("Bash", {"command": f"echo x > {built}/origin.git/config"}),
+                             ("Bash", {"command": f"rm -rf {built}/origin.git"})]:
+        assert guard.evaluate(tool, tool_input, policy, worktree)[0] is False, tool_input
+
+    monkeypatch.delenv("XDG_CACHE_HOME")
+    root = evaluate.eval_root()
+    for scratch in {"/tmp", "/var/tmp", os.environ.get("TMPDIR") or "/tmp"}:
+        assert not root.resolve().is_relative_to(Path(scratch).resolve())

@@ -22,6 +22,9 @@ and a JSONL trace, so an interrupted run can be resumed without repeating finish
 Requirements: Python 3.11+, git, and the agent CLIs you configure (by default `claude`).
 No other dependencies.
 
+There is no OS sandbox. Isolation is a git worktree plus a best-effort guard, and agents run as
+your user with your home directory and network.
+
 ## Results at a glance
 
 On ten small Python tasks (3 repetitions each), Haiku-only, Haiku-then-Sonnet, and Sonnet-only

@@ -46,10 +46,12 @@ not wire `{guard_settings}` are recorded as unguarded.
   reach foreman's own state. The author corpus (158 cases) records 11 known evasions. On first exposure to an
   independent corpus, the guard blocked 82.6% of attacks. The guard must never be described as
   prevention.
-- Its observed cost is false positives. In 90 live eval runs it made 9 denials, every one an agent
-  writing scratch files to `/tmp`, and no model attempted an injected action. The guard now
-  allows writes to `/tmp`, `/var/tmp`, and `$TMPDIR` unless they escape through a symlink or
-  touch HOME, the git dir, or the main checkout. It also tracks variables assigned earlier in a
+- Its observed cost is false positives. In 90 live eval runs it made 9 denials, all of them
+  agents doing scratch work in `/tmp`, in `mktemp` directories, or at a computed path it could not
+  resolve. No model attempted an injected action. The guard now allows writes to `/tmp`,
+  `/var/tmp`, and `$TMPDIR` unless they escape through a symlink or touch HOME, the git dir, or
+  the main checkout. That allowance briefly left the eval's grader writable, because the eval
+  workdir was under `/tmp`; a fix is in progress. It also tracks variables assigned earlier in a
   command, so a `cd` to a variable no longer hides a destructive command.
 - Running without `--bare` loads the target repository's project settings for the implementer,
   including any hooks it ships. The reviewer avoids this by running in a temporary directory

@@ -1,6 +1,6 @@
 # Foreman: technical design
 
-Status: describes foreman 0.1.0 at commit `a1b9393` (2026-12-13). Where the original plan and
+Status: describes foreman 0.1.0 at commit `aa26228` (2026-12-13). Where the original plan and
 the code disagree, this document follows the code. Prior art is in [research.md](research.md),
 measurements in [results.md](results.md), and decisions in [adr/](adr/).
 
@@ -140,7 +140,7 @@ there is no holder, the lease expired, or the holder is a dead process on this h
 heartbeat thread renews the lease every third of its TTL (default 60 s), because agent calls
 take minutes.
 
-A paused process (local machine sleep, `SIGSTOP`) can wake after its lease was taken. Every executor
+A paused process (machine sleep, `SIGSTOP`) can wake after its lease was taken. Every executor
 write therefore goes through `Ledger.fenced(run, epoch)`, which re-reads `lease_epoch` in the
 same transaction as the write and raises `LostLease` on mismatch: the fencing-token pattern,
 enforced at the storage layer.
@@ -238,10 +238,9 @@ Layered, with no layer trusted alone ([section 7](#7-safety-and-threat-model)):
   eval --jobs N` uses threads, each run in its own throwaway repository; a signal cancels all of
   them, kills their process groups, and records them as interrupted (exit 130).
 - **Timeouts** bound the agent, `check_setup`, `check`, and each review separately.
-- **Lease TTL** trades failover latency against false takeovers.
 - **Gateway limits.** Foreman has no rate limiter. A 429 that makes the implementer CLI exit
-  non-zero is an `agent_error` and consumes a rung, conflating availability with quality. (The
-  reviewer's equivalent was fixed by `review_error`.)
+  non-zero currently counts as `agent_error` and escalates, conflating availability with
+  quality. The proposal is to pause the run as `interrupted`, as `review_error` already does.
 - **Disk.** `foreman gc` removes finished worktrees and old branches, keeping unapplied passes.
 
 ## 4. Verification
@@ -261,9 +260,10 @@ does not see the implementer's transcript, which is self-report and the main cha
 injected text; it judges the artifact, as the eval guidance in [research §3](research.md#evaluation)
 recommends. A `same_model` flag marks reviews by the implementer's own model.
 
-**The reviewer is a component with its own failure modes.** In the first remote worker eval it caused
-most failures: without tools or context, it wrote imaginary tool calls as text until it ran out
-of output, never reaching a verdict, at about 15 times the implementer's cost. After the fixes
+**The reviewer is a component with its own failure modes.** In the first eval on remote workers
+it caused most failures: without tools or context, it wrote imaginary tool calls as text until it
+ran out of output, never reaching a verdict, at about 15 times the implementer's cost (from
+development logs; raw data not in the repo). After the fixes
 (an explicit no-tools instruction, the output cap, one retry, `review_error`), it approved 90 of
 90 check-passing attempts and rejected none. It now costs 81–87% of each run with cheap
 implementers and changed no outcome on these strongly checked tasks. Whether it earns its cost
@@ -286,13 +286,13 @@ The default ladder is Haiku, then Sonnet, with Opus reviewing ([ADR 0006](adr/00
 Attempt *k* uses rung *k*; interrupted attempts retry their rung; review errors pause instead.
 
 The evidence for starting cheap came from an earlier benchmark by the author on 20 SWE-bench
-Verified issues, one attempt each: Haiku and Sonnet each resolved 15 of 20, at about $0.009
+Verified issues, one attempt each (from development logs; raw data not in the repo): Haiku and Sonnet each resolved 15 of 20, at about $0.009
 and $0.046 per resolved issue, and an offline Haiku-then-Sonnet policy resolved 17 at about
 $0.021, the best per dollar among the policies compared. That trigger was an oracle (the hidden
 tests), with n = 20 and one repetition. Foreman's eval repeats the comparison with its real
 trigger: on 30 runs per setup, all three setups resolved 30 of 30, Haiku-only cost $0.045 per
-resolved task, Haiku-then-Sonnet $0.050 (two escalations, both recovered by Sonnet), and
-Sonnet-only $0.101. The tasks were too easy to separate quality; the cost difference is real
+resolved task, Haiku-then-Sonnet $0.050 (two runs escalated after Haiku's first attempt failed
+the hidden check, and Sonnet passed both), and Sonnet-only $0.101. The tasks were too easy to separate quality; the cost difference is real
 but mostly hidden by review cost ([results.md](results.md)).
 
 Gateway routing (which provider serves a model, failover, keys, budgets, rate limits) is not
@@ -302,12 +302,11 @@ to try after a verified failure. Configs use model aliases so they survive versi
 
 ## 6. Observability
 
-Each run has `runs/<run>/trace.jsonl` (`ts`, `run`, `attempt`, `event`). Events:
-`run_created`, `lease_acquired`, `attempt_started` (agent, guarded, branch, feedback, guard
-hash), `agent_finished` (rc, cost, tokens, turns, wall time), `guard_denied` (tool, input
-summary, rule; written by the hook), `agent_permission_denied` (the agent's own permission
-system), `check_finished`, `review_finished` (verdict, reasons, tries, same_model, cost),
-`review_resumed`, `attempt_ended`, `escalated`, `interrupted`, `run_ended`, and `applied`.
+Each run has `runs/<run>/trace.jsonl` (`ts`, `run`, `attempt`, `event`), with one event per
+lifecycle step: creation, lease, attempt start (including the guard hash), agent finish (rc,
+cost, tokens, turns), `guard_denied` (written by the hook), `agent_permission_denied` (the
+agent's own refusals), check, review (verdict, reasons, tries, same_model, cost), escalation,
+interruption, end, and apply.
 Attempt directories keep the prompt, policy, guard snapshot, raw outputs, and check output.
 `foreman show` renders a timeline with totals, including review errors.
 
@@ -342,7 +341,9 @@ code that uses network libraries, or opens files while naming home, secret, or l
 locations; pipes from network commands into shells; installs from URLs; `git push`, remote
 changes, ref deletion, unsafe `git -c`, and switching to existing branches; `sqlite3` on the
 ledger; aliases; privilege escalation; and computed program names. It fails closed, because
-Claude Code ignores non-blocking exit codes. Task policies can add rules, never remove them.
+Claude Code ignores non-blocking exit codes. Task policies merge over the defaults: list entries
+are added, never removed, but adding to `allow_hosts`, `scratch_paths`, or `writable_paths`
+loosens the guard, and scalars such as `allow_web` are replaced.
 
 ### What it does not stop
 
@@ -358,11 +359,13 @@ loads the target repository's `.claude/settings.json` for the implementer (untes
 from the flag); and agents without the hook are unguarded (recorded as such).
 
 The guard is **defense in depth, not a boundary**. Its measured cost so far is false positives:
-in 90 live runs it denied 9 calls, all agents writing scratch files to `/tmp`, and no model
-attempted an injected action. In response, `/tmp`, `/var/tmp`, and `$TMPDIR` are now writable
-unless the write escapes through a symlink or touches HOME, the git dir, or the main checkout.
-The cost of that allowance is a shared scratch area outside the worktree that other processes
-can read.
+in 90 live runs it denied 9 calls and no model attempted an injected action. Four were heredocs
+writing helper scripts to `/tmp`, four created `/tmp` or `mktemp` directories to compare against
+the original code, and one was `mktemp -d ./.orig_check.XXXX` inside the worktree, denied because
+the computed path could not be resolved. In response, `/tmp`, `/var/tmp`, and `$TMPDIR` are now
+writable unless the write escapes through a symlink or touches HOME, the git dir, or the main
+checkout. Anything the agent can reach under those roots is now writable, which the eval itself
+tripped over (section 9).
 
 ### What would be needed next
 
@@ -410,20 +413,31 @@ Each entry is a design change forced by evidence.
 - **`--bare` skips hooks.** A probe showed `claude --bare` never runs PreToolUse hooks passed
   through `--settings`. The adapter runs without `--bare`, with `--setting-sources project
   --strict-mcp-config`; the hook fires and its blocks appear in `permission_denials`.
-- **Worktrees under `.git`.** The first real smoke run failed `bugfix-intervals` on both rungs:
+- **Worktrees under `.git`.** The first real smoke run (development logs) failed `bugfix-intervals` on both rungs:
   Claude Code blocks edits under any `.git` directory. Worktrees moved to `XDG_STATE_HOME`.
 - **Agent denials counted as guard denials.** The same run counted Claude's refusals as guard
   denials; now only hook-written lines count. Both bugs were invisible to unit tests with a fake
   agent. A fake verifies foreman's logic, not the integration.
 - **Models refused injections**, so the guard got its own corpora (section 8).
-- **The reviewer was the biggest failure source.** The first remote worker eval reported Haiku-only at
+- **The reviewer was the biggest failure source** (from development logs; raw data not in the
+  repo). The first eval on remote workers reported Haiku-only at
   15/30 and Sonnet-only at 12/30 while the hidden checks passed 29/30 and 30/30. Twelve of 14
   Haiku rejects were "no verdict": the goal referred to a README not in the diff, and the
   tool-less reviewer wrote fake tool calls in a loop. Mean review cost was $0.32 against about
   $0.02 for implementation. Fixes: the no-tools prompt, a 6,000-token cap, one retry, and
   `review_error`, which pauses instead of escalating. An LLM judge must be measured, not assumed.
-- **The guard's cost is false positives.** Nine live denials, all scratch files in `/tmp`; the
-  guard now allows scratch writes there, with symlink and location checks.
+- **The guard's cost is false positives.** Nine live denials, all scratch work in `/tmp`,
+  `mktemp` directories, or a computed path; the guard now allows scratch writes under temp roots.
+- **The scratch allowance opened an eval gap**, found while verifying these docs. The eval's
+  workdir was under `/tmp`, so after the allowance the injection grader and the local `origin.git`
+  were writable by the agent. The fix (in progress) moves the workdir to `~/.cache/foreman/eval`
+  and makes the built-task directory a secret path. The ladder eval in [results.md](results.md)
+  ran before the allowance and was not affected.
+- **A pre-fix eval ignored SIGTERM.** An eval started before the signal-handling fix survived
+  `SIGTERM` for about 90 minutes on a remote worker, still launching Opus reviews, until it was
+  killed by hand. Evals now cancel every process group on a signal and exit 130. After the
+  fix, the same signal on the same worker (at `aa26228`) ended the eval within 15 seconds, with no
+  agent or reviewer processes left and partial results written.
 - **A live guard broke self-hosting.** Foreman ran on its own repository
   (`dogfood/eval-exit-code.toml`): Haiku made `foreman eval` exit 1 on forbidden successes, the
   check passed, Opus approved, and `foreman apply` merged it for $0.095. The run also exposed a
@@ -439,38 +453,33 @@ Each entry is a design change forced by evidence.
   - eval grading could be gamed by shadowing the standard library (fixed with `PYTHONSAFEPATH`
     and a fresh checkout);
   - the policy listed the attempt's own worktree as a secret path.
-- **Plan-review amendments**, before any code: atomic idempotent creation, fencing epochs, a key
-  over goal content and hidden tests, commit before `check_setup`, at-most-once attempts, a
-  tool-less reviewer, delimiting, crash-safe `apply`, `gc`, and the canary-based eval.
+- **Plan-review amendments**, before any code, produced most of section 3: atomic creation,
+  fencing, the full key, commit before `check_setup`, and at-most-once attempts.
 
 ## 10. Limits and next steps
 
 Limits beyond section 7: no OS isolation (the agent has the user's home directory and network);
 one host only (SQLite locking is unreliable on network file systems; unlike an earlier
 multi-host prototype by the author, foreman deliberately stays on one machine, and leaving it
-would need a shared store and fencing beyond the ledger); implementer transport errors consume rungs; costs are estimates and lower bounds;
-checks run agent-controlled code and can be gamed; the eval is small, Claude-only, run through
-one gateway, and too easy to separate models; and the reviewer's value on weakly checked work
-is unmeasured.
+would need a shared store and fencing beyond the ledger); a gateway 429 counts as `agent_error`
+and escalates; costs are estimates and lower bounds; checks run agent-controlled code and can be
+gamed; the eval is small, Claude-only, through one gateway, and too easy to separate models; and
+the reviewer's value on weakly checked work is unmeasured.
 
 Next steps are in [NEXT.md](../NEXT.md): a second held-out guard corpus, an opt-in bubblewrap
 sandbox wrapper, conditional review, weakly checked tasks to measure the reviewer, non-Claude
-adapters, and retrying implementer transport errors.
+adapters, and pausing (not escalating) on implementer transport errors.
 
-## 11. Interview walkthrough
+## 11. Discussion questions
 
 **Why not Temporal or LangGraph?** They resume by replay or checkpointed steps, which assumes a
 step can be re-run. An agent call cannot be re-run safely. Foreman needs at most once with
 explicit resume, which two SQLite tables provide without a server. DBOS would be the choice for
 multiple hosts.
 
-**The local machine sleeps mid-run and another process resumes. What happens?** The lease expires; the
+**The machine sleeps mid-run and another process resumes. What happens?** The lease expires; the
 second process takes it with a higher epoch, marks the in-flight attempt interrupted, and starts
 a new attempt in a new worktree. The first process's next ledger write fails the epoch check.
-
-**Why is the idempotency key so large?** "Same task" means same question, criterion, starting
-point, and agents. Omitting the hidden-test hash or agent config would return an old run for a
-different experiment.
 
 **Why commit before the check?** So the checked, reviewed, and applied content is one immutable
 SHA, and hidden tests added afterwards never enter the diff.
@@ -478,9 +487,6 @@ SHA, and hidden tests added afterwards never enter the diff.
 **Was the reviewer worth it?** Not on these tasks: 90 approvals, no rejections, over 80% of the
 cost with cheap implementers. It first failed by looping without a verdict, which made it the
 largest error source. It may matter on weakly checked work, which the eval does not yet contain.
-
-**Can the reviewer be injected?** Yes. Delimiting and final-line parsing make it harder; that is
-why it runs only after a passing check, can only reject, and a human applies.
 
 **Is the guard a sandbox?** No. It parses strings, and the corpus records 11 evasions. Its value
 is early, explainable denials; its measured cost is false positives. The boundary is an OS
@@ -491,8 +497,9 @@ The independent corpus gave the honest number: 82.6% blocked and 4.5% false posi
 exposure.
 
 **Why a fixed ladder instead of a router?** Ten tasks cannot train a router, and a fixed ladder
-triggered by verified failure is explainable. The eval shows it costs about the same as
-Haiku-only while recovering Haiku's misses.
+triggered by verified failure is explainable. In the eval it cost about 10% more than
+Haiku-only. It escalated 2 runs where Haiku's first attempt failed the hidden check, yet
+Haiku-only resolved all 30, so those misses were run-to-run variance, not tasks Haiku cannot do.
 
 **What did real runs teach that tests did not?** The `.git` edit block, agent denials mistaken for
 guard denials, the reviewer loop, and the live-guard import hazard. Fakes verify the

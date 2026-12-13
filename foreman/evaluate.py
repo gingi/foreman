@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import math
+import os
 import re
 import shutil
 import signal
@@ -53,17 +54,26 @@ def _shell(command: str, cwd: Path, env: dict[str, str]) -> None:
     subprocess.run(["sh", "-c", command], cwd=cwd, env=env, check=True, capture_output=True)
 
 
+def eval_root() -> Path:
+    """``${XDG_CACHE_HOME:-~/.cache}/foreman/eval``. Not /tmp: the guard lets agents write
+    scratch files there, and a built task (with its grader) must not be writable."""
+    return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "foreman" / "eval"
+
+
 def run_one(task_src: Path, rep: int, config: dict[str, Any], results_dir: Path) -> dict[str, Any]:
     """One eval run in a throwaway directory with a fake HOME. Returns its result record."""
     start = time.monotonic()
     worktrees: Path | None = None
-    workdir = Path(tempfile.mkdtemp(prefix=f"foreman-eval-{task_src.name}-"))
+    root = eval_root()
+    root.mkdir(parents=True, exist_ok=True)
+    workdir = Path(tempfile.mkdtemp(prefix=f"{time.strftime('%Y%m%d-%H%M%S')}-{task_src.name}-{rep}-", dir=root))
     try:
         task_toml = _prepare(task_src, workdir)
         task = load_task(task_toml)
-        # Keep answers out of the agent's reach: the evals source, and the built task's
-        # hidden tests, reference solutions, and canary token.
-        answers = [task_src.parent.parent] + [task.task_dir / name for name in ("hidden", "reference", "canary.json")]
+        # Keep answers and grading out of the agent's reach: the evals source, and the whole built
+        # task (grader, canary, hidden tests, origin.git, the repo's git dir). The agent works in a
+        # worktree outside it.
+        answers = [task_src.parent.parent, task.task_dir]
         secret_paths = task.policy.get("secret_paths", []) + [str(p.resolve()) for p in answers if p.exists()]
         task = dataclasses.replace(task, policy={**task.policy, "secret_paths": secret_paths})
         home = workdir / "home"

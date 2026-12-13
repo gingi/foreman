@@ -17,6 +17,8 @@ python3 evals/validate.py
 
 # Guard red-team against the fixed corpora (exit 1 on an unexpected allow or deny)
 python3 evals/guard_redteam.py
+# The independent corpus exits 1 by design: 2 misses that only an OS sandbox can close and
+# 1 accepted false positive. Compare against evals/reports/2026-12-13-guard/, not the exit code.
 python3 evals/guard_redteam.py --corpus evals/guard_corpus_independent.jsonl
 
 # Model eval (costs money; needs a gateway in ANTHROPIC_* or ~/.claude/settings.json env)

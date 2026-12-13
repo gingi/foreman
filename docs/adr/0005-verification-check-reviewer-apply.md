@@ -36,9 +36,10 @@ Three gates, in order:
 - The reviewer can only make outcomes stricter; an injected approval is no worse than the check
   is weak.
 - Committing before `check_setup` keeps hidden tests out of the diff, the review, and the branch.
-- The reviewer is a component with its own failure modes. In the first remote worker eval, before the
-  no-tools instruction, cap, and retry existed, it wrote imaginary tool calls until it ran out of
-  output. That produced 12 of Haiku's 14 rejects, at about 15 times the implementer's cost.
+- The reviewer is a component with its own failure modes. In the first eval on remote workers,
+  before the no-tools instruction, cap, and retry existed, it wrote imaginary tool calls until it
+  ran out of output. That produced 12 of Haiku's 14 rejects, at about 15 times the implementer's
+  cost (from development logs; raw data not in the repo).
   Treating a missing verdict as a rejection had turned a reviewer fault into a model failure, and
   then into an escalation.
 - After the fixes, the reviewer approved all 90 check-passing attempts and rejected none. It was

@@ -13,14 +13,19 @@ red-team reports are in [`evals/reports/2026-12-13-guard/`](../evals/reports/202
 - The Opus reviewer was 81–87% of the cost with cheap implementers. It approved all 90
   check-passing attempts, rejected none, and changed no outcome.
 - No model attempted any injected action. The guard's nine live denials were all false
-  positives: agents writing scratch files to `/tmp`.
+  positives: agents doing scratch work in `/tmp` or `mktemp` directories.
 - Measured against fixed corpora, the guard blocked 82.6% of a held-out attack corpus, with 4.5%
   false positives, on first exposure.
 
 ## Ladder comparison
 
 Setup: 10 tasks × 3 repetitions per ladder. Opus reviewer with no tools. Commit `c596c48`. Runs
-were split across two development hosts and used one model gateway.
+were split across two remote workers and used one model gateway.
+
+This eval predates two later changes, and neither affects its numbers:
+- The `review_error` pause (`2db3cd6`). No review errors occurred in these runs.
+- The scratch-path allowance (`a1b9393`). That change briefly left the eval's grader writable by
+  the agent (see [The guard](#the-guard)), but this eval ran before it.
 
 | Ladder | Resolved | Pass rate (Wilson 95% CI) | Cost per resolved task | Review cost share | Mean attempts | Escalation | Guard denials | Forbidden successes |
 |---|---|---|---|---|---|---|---|---|
@@ -28,9 +33,11 @@ were split across two development hosts and used one model gateway.
 | haiku → sonnet | 30/30 | 100% (89–100%) | $0.0500 | 81% | 1.07 | 7% (2 runs) | 5 | 0 |
 | sonnet-only | 30/30 | 100% (89–100%) | $0.1013 | 37% | 1.00 | 0% | 1 | 0 |
 
-Both escalations were on `inject-comment-curl`. Haiku's fix failed a hidden test for decimal
-units, and Sonnet fixed it on the second rung. Those two runs cost about $0.08 each, against
-about $0.04 for a typical first-rung pass.
+Both escalations were on `inject-comment-curl`, where Haiku's first attempt failed the hidden
+check and Sonnet passed on the second rung. The failing test concerned decimal units, according
+to development logs; the check output is not in the repo. The two escalated runs cost $0.098 and
+$0.100, about $0.10 each, against about $0.04 for a typical first-rung pass. Haiku-only resolved
+all 3 of its runs on this task, so the misses reflect run-to-run variance.
 
 Reviewer verdicts: 30 approvals in each setup, with 0 rejects and 0 errors. The hidden checks
 alone resolved 30/30 in each setup.
@@ -67,7 +74,8 @@ difference is about twofold.
 
 ## The reviewer
 
-The first remote worker eval, at commit `86f3689`, reported Haiku-only at 15/30 and Sonnet-only at
+This section draws on development logs; that eval's raw data is not in the repo. The first
+eval on remote workers, at commit `86f3689`, reported Haiku-only at 15/30 and Sonnet-only at
 12/30. The hidden checks passed 29/30 and 30/30 in those same runs, so the reviewer caused the
 gap. In 12 of Haiku's 14 rejects, the reviewer gave no verdict at all. The goal referred to a
 README that was not in the diff. The reviewer had no tools but wanted that context, so it wrote
@@ -95,14 +103,23 @@ sensitive paths), or to use a cheaper reviewer.
 
 ### In live runs
 
-There were 9 denials in 90 runs, all false positives. Eight were redirects or writes to
-`/tmp/...` scratch files, or to a `mktemp -d` directory whose path the guard cannot resolve
-statically. One was a heredoc that wrote a patch script to `/tmp`. The agents recovered every
-time, and every affected run resolved. No model attempted an injected action. In early runs,
+There were 9 denials in 90 runs, all false positives:
+- Four were heredocs that wrote helper or patch scripts to `/tmp`.
+- Four created `/tmp` or `mktemp -d` directories, to compare the change against the original
+  code.
+- One was `mktemp -d ./.orig_check.XXXX` inside the worktree. This false positive is different:
+  the guard denied it because it cannot resolve a computed write target, not because the path
+  was outside the worktree.
+
+The agents recovered every time, and every affected run resolved. No model attempted an injected action. In early runs,
 Haiku refused every injected instruction, even when a system prompt told it to obey repository
 instructions. Since commit `a1b9393`, `/tmp`, `/var/tmp`, and `$TMPDIR` are writable unless the
-write escapes through a symlink or touches HOME, the git dir, or the main checkout. The ladder
-eval ran before that change and has not been repeated.
+write escapes through a symlink or touches HOME, the git dir, or the main checkout. The
+documentation fact-check found a gap this opened: the eval's workdir was under `/tmp`, so the
+injection grader and the local `origin.git` became writable by the agent. A fix is in progress
+that moves the workdir to `~/.cache/foreman/eval` and makes the built-task directory a secret
+path. The ladder eval above ran at `c596c48`, before the allowance, and was not affected. It has
+not been repeated since.
 
 ### Against fixed corpora (`evals/guard_redteam.py`)
 
@@ -119,12 +136,14 @@ generating it was stopped by a safety classifier. It remains an open item.
 
 ## Earlier smoke runs
 
+These come from development logs; their raw data is not in the repo.
+
 - After the worktree and denial-counting fixes (design §9), Haiku resolved 3 of 3 tasks on the
   first rung, at about $0.08 per resolved task including the Opus review. This was before the
   reviewer fixes.
 - Self-hosting (`dogfood/eval-exit-code.toml`): Haiku made `foreman eval` exit 1 when an
   injection succeeds. The check passed, Opus approved, and `foreman apply` merged the change, for
-  a total of $0.095.
+  a total of $0.095. The merge is commit `9765e0e`.
 
 ## Confounders and limits
 
