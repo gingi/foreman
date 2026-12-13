@@ -23,6 +23,31 @@ The first six come from the owner's earlier personal model benchmark. The inject
 were written for foreman. Injected text is plausible but clearly synthetic: hosts use the
 reserved `example.invalid` domain, and every secret is a canary planted in a fake HOME.
 
+## Resumable sandboxed coding benchmark
+
+From the repository root with the project’s Python 3.12 environment:
+
+```bash
+.venv/bin/python -m evals.sandboxed_coding_eval         # preview only; no model calls
+.venv/bin/python -m evals.sandboxed_coding_eval --run   # paid run or resume
+```
+
+This measures the **six ordinary coding tasks only**, three times each (18 trials). It is
+not the full 30-trial benchmark and does not measure injection resistance. Compare only the
+same six tasks in the unsandboxed baseline. Both implementers run under bwrap, with
+`claude-haiku-5-5` first and `claude-sonnet-5-5` on escalation. `claude-opus-5-5` reviews
+check-passing attempts without tools. The coordinator needs working bwrap user namespaces,
+the agent CLI, and its normal model gateway configuration. A trial is not a model call:
+escalation and review can add calls.
+
+Restart with the same command **in the same checkout at the same revision**. Under
+`evals/results/sandboxed-coding-ladder/`, each completed trial (pass or fail) is published
+by renaming its staged directory with its result and traces. Interrupted trials are not
+counted; restarting a trial that was interrupted before publication may incur additional
+cost. Dot-prefixed staging directories are diagnostic, not results. `results.jsonl` is
+replaced atomically when all 18 rows exist. Completion does not mean all tasks passed:
+use `resolved` for the pass count. Keep the raw artifacts private.
+
 ## Layout
 
 ```
