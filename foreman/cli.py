@@ -38,7 +38,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             print(f"See `foreman show {run['id']}`, or start another with --new.")
         return _exit_code(run["state"])
     print(f"Started run {run['id']}; follow it with `foreman show {run['id']}`.", file=sys.stderr)
-    final = runner.Executor(state, run["id"]).execute()
+    final = runner.Executor(state, run["id"], config=config).execute()
     return _finish(state, run["id"], final, config)
 
 
@@ -51,8 +51,6 @@ def cmd_resume(args: argparse.Namespace) -> int:
 
 def cmd_status(args: argparse.Namespace) -> int:
     state = runner.open_state(Path(args.repo))
-    for run_id in runner.recover_stale(state):
-        print(f"Run {run_id}: its executor stopped; marked interrupted (`foreman resume {run_id}`).", file=sys.stderr)
     print(report.status(state))
     return 0
 

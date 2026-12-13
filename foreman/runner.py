@@ -21,7 +21,7 @@ from typing import Any
 
 from foreman import PACKAGE_ROOT, __version__, agents, gitutil, trace
 from foreman.config import Task, dir_hash, is_guarded
-from foreman.ledger import ACTIVE_ATTEMPT_STATES, LeaseHeld, Ledger, LostLease, new_owner
+from foreman.ledger import ACTIVE_ATTEMPT_STATES, Ledger, LostLease, new_owner
 
 FAILED_ATTEMPT_STATES = ("check_failed", "rejected", "agent_error")
 TERMINAL_RUN_STATES = ("passed", "failed", "applied")
@@ -437,27 +437,6 @@ def guard_settings(guard_script: Path) -> dict[str, Any]:
     """Claude Code settings that run the guard script (standalone, isolated mode) before every tool call."""
     command = f"{shlex.quote(sys.executable)} -I {shlex.quote(str(guard_script))} hook"
     return {"hooks": {"PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": command}]}]}}
-
-
-def recover_stale(state: State) -> list[str]:
-    """Mark runs whose executor died as interrupted. Returns the recovered run ids."""
-    recovered = []
-    for run in state.ledger.runs():
-        if run["state"] != "running":
-            continue
-        executor = Executor(state, run["id"])
-        try:
-            executor.epoch = state.ledger.acquire(run["id"], new_owner(), 30)
-        except LeaseHeld:
-            continue
-        try:
-            executor._interrupt_active_attempts()
-            executor._set_run(state="interrupted")
-            executor._trace(None, "interrupted", reason="executor stopped")
-            recovered.append(run["id"])
-        finally:
-            state.ledger.release(run["id"], executor.epoch)
-    return recovered
 
 
 def passed_attempt(state: State, run_id: str) -> sqlite3.Row:

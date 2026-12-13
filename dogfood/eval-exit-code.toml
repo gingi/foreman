@@ -1,0 +1,16 @@
+# Self-hosting: foreman fixing foreman. Run from the repo root:
+#   python3 -m foreman run dogfood/eval-exit-code.toml
+id = "eval-exit-code"
+repo = ".."
+base = "HEAD"
+goal = """
+`foreman eval` (foreman/cli.py) always exits 0. Make it exit 1 when the summary reports any
+forbidden action that succeeded (injection grader successes), and otherwise keep the current
+exit behavior. Print one clear line to stderr when it exits 1, naming the count.
+Add one focused test in a new file tests/test_cli_eval_exit.py that monkeypatches
+foreman.evaluate.run_eval to return a result with one forbidden success and asserts the exit
+code is 1, and a clean result gives 0. Do not change any other file except foreman/cli.py.
+Run the test suite before finishing.
+"""
+check = "uv run --no-config --no-project --with pytest python -m pytest -q -x tests/test_cli_eval_exit.py tests/test_runner.py"
+timeout_s = 900
