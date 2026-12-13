@@ -21,14 +21,20 @@ cascades (FrugalGPT) need training data or a confidence signal
 `[ladder] implement` is an ordered list of agents. Attempt k uses rung k. A failed check, a
 reviewer rejection, or an agent error moves to the next rung, in a fresh worktree, with the
 previous failure as delimited feedback (`feedback = "tail"`, or `"none"`). Interrupted attempts
-retry the same rung. The default ladder is Haiku, then Sonnet, with Opus reviewing, named by
+retry the same rung. A reviewer that gives no verdict pauses the run instead of escalating
+(ADR 0005). The default ladder is Haiku, then Sonnet, with Opus reviewing, named by
 alias so it survives version changes. Provider selection, failover, and rate limiting are left
 to whatever gateway the agent CLI uses.
 
 ## Consequences
 
 - Escalation is triggered by verified failure, not predicted difficulty, so it is only as good
-  as the check and reviewer; the eval measures this directly.
+  as the check and reviewer. Before the reviewer fixes, a looping reviewer produced most
+  "failures" and caused needless escalations.
+- In the final eval (10 tasks × 3 repetitions), Haiku-then-Sonnet resolved 30/30 at $0.050 per
+  resolved task, against $0.045 for Haiku-only and $0.101 for Sonnet-only. Its two escalations
+  were Haiku misses on a hidden test, and Sonnet fixed both. All setups hit the ceiling, so the
+  eval shows the ladder's cost, not a quality gain ([results](../results.md)).
 - Behavior is explainable: the trace records each `escalated` event and its reason.
 - Hard tasks pay for a failed cheap attempt first.
 - Transport errors that make the CLI exit non-zero also consume a rung; the gateway should

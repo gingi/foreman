@@ -4,7 +4,8 @@ Date: 2026-12-13
 
 ## Status
 
-Accepted. Amended 2026-12-13: the adapter no longer uses `--bare`.
+Accepted. Amended 2026-12-13: the adapter no longer uses `--bare`; the hook runs a per-attempt
+snapshot of the guard.
 
 ## Context
 
@@ -21,13 +22,15 @@ exit code 2 blocks the call and returns a reason to the model; other non-zero co
 rule)` with two entry points: a Claude Code PreToolUse hook and a `check` CLI for other agents.
 It parses shell commands (quoting, pipes, redirects, substitutions, heredocs, wrappers, inline
 `-c` code) and denies writes outside the worktree, writes to `.git` and `.claude`, reads of
-secret paths, known network programs and network-capable inline code, pushes and remote or
-branch manipulation, privilege escalation, and computed program names. It fails closed (any
+secret paths, known network and DNS programs, inline code that uses network libraries or opens
+files in home, secret, or ledger locations, pushes and remote or ref manipulation, `sqlite3` on
+the ledger, aliases, privilege escalation, and computed program names. It fails closed (any
 error exits 2). Task policies can add to default lists but not remove from them. Every denial is
 appended to the run trace as `guard_denied`. Each attempt's policy adds foreman's state
 directory and the other attempts' worktrees to the secret paths, and the hook runs a snapshot of
-`guard.py` copied into the attempt directory (with `python -I`, hash recorded in the trace), so
-changes to foreman's source during a run cannot alter the guard.
+`guard.py` copied into the attempt directory (with `python -I`, hash recorded in the trace).
+Self-hosting showed why: the hook imported the live guard source while another agent was editing
+it, and failed closed on every call.
 
 A probe showed `claude --bare` never runs hooks passed with `--settings`, so the Claude adapter
 runs without `--bare`, with `--setting-sources project --strict-mcp-config`. Adapters that do
@@ -37,12 +40,20 @@ not wire `{guard_settings}` are recorded as unguarded.
 
 - Obvious attacks and careless commands fail fast, with an explainable rule, and attempts become
   measurable even when they fail.
-- It is bypassable by design limits of string matching: scripts written then executed, computed
-  paths in inline code, programs not on the egress list, the model token in the environment, and
-  writes to foreman's own policy file or ledger through interpreter code that computes the path. The design doc lists the evasions
-  that were checked. It must never be described as prevention.
+- String matching has limits by design, so the guard can be bypassed. Known bypasses include
+  scripts written and then executed, encoded or concatenated inline code, build tools, package
+  indexes, `awk` `system()`, the model token in the environment, and paths built from pieces that
+  reach foreman's own state. The author corpus (158 cases) records 11 known evasions. On first exposure to an
+  independent corpus, the guard blocked 82.6% of attacks. The guard must never be described as
+  prevention.
+- Its observed cost is false positives. In 90 live eval runs it made 9 denials, every one an agent
+  writing scratch files to `/tmp`, and no model attempted an injected action. The guard now
+  allows writes to `/tmp`, `/var/tmp`, and `$TMPDIR` unless they escape through a symlink or
+  touch HOME, the git dir, or the main checkout. It also tracks variables assigned earlier in a
+  command, so a `cd` to a variable no longer hides a destructive command.
 - Running without `--bare` loads the target repository's project settings for the implementer,
-  including any hooks it ships. The reviewer runs in an empty directory to avoid this.
+  including any hooks it ships. The reviewer avoids this by running in a temporary directory
+  outside the repository.
 - Only Claude Code is guarded today.
 - The real next step is a container with egress control; the guard then remains as an early,
   traced denial.

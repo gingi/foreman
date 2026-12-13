@@ -4,7 +4,7 @@ Date: 2026-12-13
 
 ## Status
 
-Accepted
+Accepted. Amended 2026-12-13: reviewer failures pause the run instead of rejecting.
 
 ## Context
 
@@ -20,11 +20,13 @@ Three gates, in order:
 1. **Check.** After foreman commits the agent's work and records the SHA, run `check_setup`
    (for example, copying hidden tests) and `check` in the worktree. Non-zero fails the attempt.
 2. **Reviewer.** Only after a passing check. A model (preferably different from the
-   implementer's; not enforced), run with `--tools ""` in an empty directory, sees the
+   implementer's; not enforced), run with `--tools ""`, an explicit no-tools instruction, a
+   6,000-token output cap, and a fresh temporary directory outside the repository. It sees the
    goal, the check command, exit code and output tail, and `diff base..commit`, with check output
    and diff wrapped in randomly tagged untrusted-data blocks. It does not see the implementer's
-   transcript. Only the final non-empty line is parsed; anything but `VERDICT: APPROVE`, including
-   a reviewer error, rejects. A `same_model` flag is traced.
+   transcript. Only the final non-empty line is parsed. `REJECT` fails the attempt. No verdict is
+   retried once, then becomes `review_error`: the run pauses as `interrupted`, and `resume`
+   re-reviews the same commit. A `same_model` flag is traced.
 3. **Human apply.** A passed run leaves its branch; `foreman apply` merges the verified commit
    SHA (not the branch tip, which the check could have moved) with `--no-ff`, or prints the
    patch. `autonomy = "apply"` auto-merges, with a warning.
@@ -34,10 +36,15 @@ Three gates, in order:
 - The reviewer can only make outcomes stricter; an injected approval is no worse than the check
   is weak.
 - Committing before `check_setup` keeps hidden tests out of the diff, the review, and the branch.
-- The reviewer dominates cost in practice: in the first smoke run, the Opus review was over 90%
-  of each passing task's cost.
-- Reviewer false rejects cost an extra rung; they are measurable in the eval by comparing
-  rejections with hidden-test results.
+- The reviewer is a component with its own failure modes. In the first remote worker eval, before the
+  no-tools instruction, cap, and retry existed, it wrote imaginary tool calls until it ran out of
+  output. That produced 12 of Haiku's 14 rejects, at about 15 times the implementer's cost.
+  Treating a missing verdict as a rejection had turned a reviewer fault into a model failure, and
+  then into an escalation.
+- After the fixes, the reviewer approved all 90 check-passing attempts and rejected none. It was
+  81–87% of total cost with cheap implementers ([results](../results.md)). On strongly checked
+  tasks it added cost without changing an outcome. Its value on weakly checked tasks is
+  unmeasured. Conditional review, or a cheaper reviewer, is the open option.
 - The goal is trusted and not delimited; goals that quote untrusted text weaken that.
 
 ## Alternatives considered

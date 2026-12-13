@@ -22,6 +22,15 @@ and a JSONL trace, so an interrupted run can be resumed without repeating finish
 Requirements: Python 3.11+, git, and the agent CLIs you configure (by default `claude`).
 No other dependencies.
 
+## Results at a glance
+
+On ten small Python tasks (3 repetitions each), Haiku-only, Haiku-then-Sonnet, and Sonnet-only
+all resolved 30 of 30 runs, at $0.045, $0.050, and $0.101 per resolved task. The Opus reviewer
+was 81–87% of the cost with cheap implementers, and it changed no outcome on these strongly
+checked tasks. No model attempted an injected action. The guard blocked 82.6% of a held-out
+attack corpus on first exposure. Details and caveats: [docs/results.md](docs/results.md). How it
+works and where it falls short: [docs/design.md](docs/design.md).
+
 ## Usage
 
 ```bash
@@ -110,5 +119,5 @@ agents such as Claude Code refuse to edit files under a `.git` directory.
 ## Tests
 
 ```bash
-python3 -m pytest -q
+uv run --no-config --no-project --with pytest python -m pytest -q   # or: python3 -m pytest -q, if pytest is installed
 ```

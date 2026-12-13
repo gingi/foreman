@@ -23,7 +23,9 @@ the repository:
 - **WAL mode** and a 30-second busy timeout, so readers do not block the writer.
 - **`BEGIN IMMEDIATE`** for every transaction, so read-check-write sequences are atomic.
 - **Idempotent creation**: a partial unique index on `run(idem_key) WHERE state != 'failed'`
-  plus check-then-insert in one immediate transaction.
+  plus check-then-insert in one immediate transaction. The key hashes the real config values.
+  The stored copy masks secret-looking values and keeps their hashes, so `resume` reads them from
+  the environment and refuses to continue if they changed.
 - **A lease** per run (`lease_owner = host:pid:uuid`, `lease_expires`, `lease_epoch`), renewed by
   a heartbeat thread every TTL/3. It can be taken when expired, or at once when the holder is a
   dead process on this host.
@@ -39,10 +41,10 @@ the repository:
 - Single host only. SQLite locking is unreliable on network file systems, so multi-host
   workers would need a different store.
 - The ledger sits outside the worktree but inside the user's account. The guard treats the
-  state directory as a secret path, but a script that computes the path can still modify it
-  (design §7).
-- Foreman owns its concurrency code (the ledger module is about 200 lines) that a framework would otherwise own; it is
-  covered by a test that kills a live executor and resumes.
+  state directory as a secret path and denies `sqlite3` on it and obvious inline-code access,
+  but a script that builds the path from pieces can still modify it (design §7).
+- Foreman owns its concurrency code (the ledger module is about 200 lines), which a framework
+  would otherwise own. A test covers it by killing a live executor and resuming.
 
 ## Alternatives considered
 

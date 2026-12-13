@@ -4,7 +4,7 @@ Date: 2026-12-13
 
 ## Status
 
-Accepted
+Accepted. Amended 2026-12-13: `status` is read-only; reviewer failures pause the run.
 
 ## Context
 
@@ -21,10 +21,15 @@ Each attempt executes at most once.
 - The attempt row is inserted (state `running`) before the agent starts, as a record of intent.
 - When an executor acquires a run, any attempt still in `running`, `checking`, or `reviewing`
   is marked `interrupted`, with `cost_usd = NULL` and the tail of its output in the trace.
-  `foreman status` does the same for runs whose executor is gone.
+  Recovery happens only when a run is resumed; `foreman status` only reads.
 - `foreman resume <run>` starts a *new* attempt on the same rung, in a new worktree. Interrupted
   attempts do not count as failed rungs.
-- Completed attempts are never re-executed. Side effects of interrupted attempts are not undone.
+- Completed attempts are never re-executed, and a run with a passed attempt is never re-run,
+  even if the executor died before marking the run passed. Side effects of interrupted attempts
+  are not undone.
+- If the reviewer gives no verdict after one retry, the attempt ends as `review_error` and the
+  run stops as `interrupted`. Resuming re-reviews the recorded commit; the agent is not re-run.
+- `SIGTERM` and `SIGHUP` become a clean exit, so the interrupt record is written.
 
 ## Consequences
 

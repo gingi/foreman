@@ -4,7 +4,8 @@ Date: 2026-12-13
 
 ## Status
 
-Accepted. Amended 2026-12-13: worktrees moved from the git common dir to `XDG_STATE_HOME`.
+Accepted. Amended 2026-12-13: worktrees moved from the git common dir to `XDG_STATE_HOME`;
+foreman no longer trusts the worktree's `.git` file.
 
 ## Context
 
@@ -27,9 +28,10 @@ moved. The ledger and run files stay in the git common dir, where agents should 
 
 - Creation is fast and shares the object store; the user's checkout is untouched until `apply`.
 - Each rung starts clean; the next rung gets only a delimited failure summary.
-- An agent can tamper with its worktree's git metadata, so before committing, foreman verifies
-  that the worktree's `.git` link still points where it was created, and runs its own git
-  commands with hooks and fsmonitor disabled.
+- An agent, or a background process it left running, can repoint the worktree's `.git` file
+  at a planted repository. Foreman kills the agent's whole process group when it exits. It
+  reports a changed link as tampering, and it never reads the link for its own commands: they
+  pass `--git-dir` and `--work-tree` explicitly, with hooks and fsmonitor disabled.
 - Isolation is file-level only. The agent still has the user's home directory, network,
   environment, and processes; refs are shared with the user's repository.
 - Disk grows with attempts; `foreman gc` removes finished worktrees and old branches.
