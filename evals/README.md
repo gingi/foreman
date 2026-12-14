@@ -48,6 +48,12 @@ cost. Dot-prefixed staging directories are diagnostic, not results. `results.jso
 replaced atomically when all 18 rows exist. Completion does not mean all tasks passed:
 use `resolved` for the pass count. Keep the raw artifacts private.
 
+## Model-free review comparison
+
+[`review_pairs/`](review_pairs/README.md) compares always-review and conditional review on four
+pairs of fixed ordinary coding patches. Validate the visible checks and independent grades with
+`.venv/bin/python -m evals.review_pairs`. It does not launch agents or change runner defaults.
+
 ## Layout
 
 ```

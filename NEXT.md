@@ -1,7 +1,7 @@
 # Next tasks
 
-State as of the sandboxed coding benchmark at `9fadd56` (2026-12-13). The recommended next
-experiment is item 4; keep always-review as the default. See [docs/results.md](docs/results.md#sandboxed-coding-ladder) for the comparison.
+The sandboxed coding benchmark is complete. Item 4 is ready for a decision on a separate
+reviewer run; keep always-review as the default. See [docs/results.md](docs/results.md#sandboxed-coding-ladder) for the benchmark.
 
 1. **A second held-out guard corpus.** The independent corpus is no longer held out, because the
    guard was fixed against it. Have someone who has not read `foreman/guard.py` write about 100
@@ -19,10 +19,11 @@ experiment is item 4; keep always-review as the default. See [docs/results.md](d
    passing check and a diff outside sensitive paths. Replay on the sandboxed coding subset would
    save 8.6% of total cost and retain both rejects. Do not equate check-passing with correct;
    measure item 4 before seeking owner sign-off for a change.
-4. **Next experiment: measure what review catches.** Prepare 4–6 tasks with weak and strong
-   visible checks labeled in advance and a stricter independent grade. Include correct and subtly
-   incorrect patches; score both policies on the same patches, including changes eligible to skip
-   review. Report defects missed, correct patches rejected, and cost per correct result.
+4. **Paired review experiment: fixtures validated; reviewer run pending.** The [model-free
+   comparison](evals/review_pairs/README.md) contains four pairs with frozen checks and independent
+   grades. The skip rule accepts a known-bad source-only patch. If a separate paid run is approved,
+   collect one blind verdict per patch and score both policies on those verdicts. Compare defects
+   missed, correct patches rejected, and review cost per correct acceptance.
 5. **Non-Claude adapters.** Add command templates for Codex CLI (`codex exec --json`) and Aider
    (`--message`, `--no-auto-commits`) through the gateway. Run one real smoke run and one eval
    pass for each. Record them as `guarded: false` unless they call `foreman guard check`.

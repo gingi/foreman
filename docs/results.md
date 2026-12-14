@@ -311,10 +311,13 @@ tests, CI, build files, dependency manifests, and `.claude`). Applied retrospect
 strongly checked tasks, it would skip four of 20 reviews: three `bugfix-intervals` diffs and one
 `debug-report` diff. All four were approved. Their recorded reviews cost $0.1102, or 8.6% of the
 total bill; both rejected diffs changed tests and would still be reviewed. This is a replay
-estimate, not measured savings or proof that skipping review is safe. Next, compare both policies
-on the same patches with weak and strong visible checks labeled before review. An independent
-grade should cover cases the visible checks miss. Report defects missed, correct patches rejected,
-and cost per correct result before seeking a default change.
+estimate, not measured savings or proof that skipping review is safe.
+
+The follow-up [paired review study](../evals/review_pairs/README.md) now has four tasks with
+weak or strong checks labeled before review. All eight fixed patches pass their visible check;
+four fail a separate behavioral grade. The skip rule accepts both sales-report patches, including
+one that rejects valid amounts with two thousands separators. This is a planted counterexample,
+not a measured reviewer catch or a defect-rate estimate. Actual verdicts and costs are pending.
 
 ## Earlier smoke runs
 
