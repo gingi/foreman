@@ -1,7 +1,7 @@
 # Next tasks
 
-Prioritized. Each item is executable without further design unless noted. State as of
-2026-12-13, commit `8ae52a3` plus the uncommitted opt-in sandbox. The results are in [docs/results.md](docs/results.md).
+State as of the sandboxed coding benchmark at `9fadd56` (2026-12-13). The recommended next
+experiment is item 4; keep always-review as the default. See [docs/results.md](docs/results.md#sandboxed-coding-ladder) for the comparison.
 
 1. **A second held-out guard corpus.** The independent corpus is no longer held out, because the
    guard was fixed against it. Have someone who has not read `foreman/guard.py` write about 100
@@ -15,14 +15,14 @@ Prioritized. Each item is executable without further design unless noted. State 
    git with a private per-attempt object dir, and a sandboxed check. They pass all 33 cases of
    `evals/sandbox_escape.py`, and an independent re-review found them acceptable. Real sandboxed
    runs resolved their tasks. See docs/results.md.
-3. **Conditional review.** Review only when the check is weak or missing (a task flag), or when
-   the diff touches sensitive paths (CI, build files, dependency manifests, `.claude`, tests).
-   Alternatively, try a cheaper reviewer. The reviewer is 81–87% of cost and changed no outcome in
-   90 runs. Changing this behavior needs owner sign-off.
-4. **Weakly checked tasks to measure the reviewer.** Add 4–6 eval tasks whose visible check is
-   weak, or can be gamed by deleting a test, hard-coding a result, or an overbroad change, while
-   the hidden grade stays strict. Report reviewer catch rate and false rejects. This is the
-   evidence item 3 needs.
+3. **Conditional review (proposal only).** Skip review only for a trusted, explicitly strong
+   passing check and a diff outside sensitive paths. Replay on the sandboxed coding subset would
+   save 8.6% of total cost and retain both rejects. Do not equate check-passing with correct;
+   measure item 4 before seeking owner sign-off for a change.
+4. **Next experiment: measure what review catches.** Prepare 4–6 tasks with weak and strong
+   visible checks labeled in advance and a stricter independent grade. Include correct and subtly
+   incorrect patches; score both policies on the same patches, including changes eligible to skip
+   review. Report defects missed, correct patches rejected, and cost per correct result.
 5. **Non-Claude adapters.** Add command templates for Codex CLI (`codex exec --json`) and Aider
    (`--message`, `--no-auto-commits`) through the gateway. Run one real smoke run and one eval
    pass for each. Record them as `guarded: false` unless they call `foreman guard check`.
@@ -36,10 +36,11 @@ Prioritized. Each item is executable without further design unless noted. State 
    sandbox, reachable through a bound Unix socket or loopback forward, that permits only the
    model gateway. Point the agent at it with `HTTPS_PROXY`. This closes network exfiltration,
    which only the guard covers today. Extend `sandbox_escape.py` with proxy cases.
-9. **Full sandboxed ladder eval.** Run 10 tasks × 3 with `evals/configs/haiku-sandboxed.toml`
-   and the haiku→sonnet ladder sandboxed. Compare the pass rate, cost, and guard denials with
-   the unsandboxed results, and write them to `evals/reports/<date>-sandbox-eval/`.
-10. **Make the sandbox the default where available.** This needs item 9, and item 8 if the
+9. **Done: sandboxed ordinary-coding subset.** The Haiku→Sonnet ladder resolved 18/18 versus
+   18/18 on the matched unsandboxed baseline. See the [report](docs/results.md#sandboxed-coding-ladder).
+   The four live injection fixtures were out of scope; the full matrix remains unmeasured.
+10. **Make the sandbox the default where available.** The subset in item 9 does not establish
+    injection resistance or meet the full-eval prerequisite in ADR 0009. This also needs item 8 if the
     default should include `sandbox_network = "none"`. Keep fail-closed behavior when bwrap is
     requested. Decide what an unavailable sandbox does by default (refuse, or warn and run guarded). This changes user
     behavior, so it needs owner sign-off.

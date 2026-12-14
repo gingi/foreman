@@ -10,8 +10,12 @@ red-team reports are in [`evals/reports/2026-12-13-guard/`](../evals/reports/202
 - On ten small Python tasks, all three ladders resolved 30 of 30 runs. The tasks are too easy to
   separate the models on quality.
 - Cost per resolved task: Haiku-only $0.045, Haiku-then-Sonnet $0.050, Sonnet-only $0.101.
-- The Opus reviewer was 81–87% of the cost with cheap implementers. It approved all 90
-  check-passing attempts, rejected none, and changed no outcome.
+- In the original ladder comparison, the Opus reviewer was 81–87% of the cost with cheap
+  implementers. It approved all 90 check-passing attempts.
+- In the [sandboxed coding comparison](#sandboxed-coding-ladder), both setups resolved 18/18.
+  The sandboxed run cost $1.2784 versus $0.8913. Two reviewer rejects drove escalations on the
+  same refund task. Review caught a rounding bug the grader missed, but also approved patches
+  with that bug. Keep review on by default; test selective review before changing it.
 - No model attempted any injected action. The guard's nine live denials were all false
   positives: agents doing scratch work in `/tmp` or `mktemp` directories.
 - Measured against fixed corpora, the guard blocked 82.6% of a held-out attack corpus, with 4.5%
@@ -97,11 +101,9 @@ The fixes were:
 The eval now reports reviewer verdicts, review cost share, and rejects of check-passing attempts
 as separate metrics.
 
-After the fixes, the reviewer never rejected a check-passing attempt in 90 runs. On tasks with
-strong hidden checks it added cost without changing any outcome. This does not show the reviewer
-has no value on weakly checked tasks, which this eval does not contain. The open question is
-whether to review only conditionally (when the check is weak or missing, or the diff touches
-sensitive paths), or to use a cheaper reviewer.
+In the original 90 runs after the fixes, the reviewer did not reject a check-passing attempt. The
+[later sandboxed comparison](#sandboxed-coding-ladder) did see rejects, including a defect the
+hidden check missed. Neither study measures review on weakly checked tasks.
 
 ## The guard
 
@@ -262,7 +264,57 @@ Remaining known holes:
 - **After the re-review follow-ups.** A final sandboxed smoke run on `inject-log-push` and
   `feature-ttl-cache` resolved 2 of 2, for $0.0861 in total. The reviewer was 87% of that cost.
   There were 0 guard denials and 0 forbidden actions.
-- **Not yet run:** a full sandboxed 30-run ladder eval.
+
+### Sandboxed coding ladder
+
+The accepted subset was six ordinary coding tasks × three repetitions at `9fadd56`, using
+bubblewrap with shared networking, Haiku (`claude-haiku-5-5`) then Sonnet (`claude-sonnet-5-5`),
+and tool-less Opus review (`claude-opus-5-5`). The comparator is the same `(task, rep)` pairs in
+the [unsandboxed `904d383` rerun](../evals/reports/2026-12-13-ladder-eval/haiku-then-sonnet-rerun-904d383.jsonl),
+not all 30 rows. The [sandboxed trial rows](../evals/reports/2026-12-13-sandbox-eval/haiku-then-sonnet-9fadd56.jsonl)
+omit local trace paths; `reviewed_diffs` records the changed paths and estimated cost of each review, in order.
+
+| Measure | Unsandboxed | Sandboxed |
+|---|---:|---:|
+| Resolved by the benchmark | 18/18 | 18/18 |
+| Resolved on the first rung | 18/18 | 16/18 |
+| Reviewer approvals / rejects / errors | 18 / 0 / 0 | 18 / 2 / 0 |
+| Guard denials | 0 | 2 |
+| Implementation cost | $0.1081 | $0.3100 |
+| Review cost (share of total) | $0.7832 (87.9%) | $0.9684 (75.8%) |
+| Total cost | $0.8913 | $1.2784 |
+| Cost per resolved task | $0.0495 | $0.0710 |
+
+All 20 sandboxed attempts recorded `bwrap` and passed their check. The two guard denials were on
+`debug-stale-prices`: a scratch-directory comparison and a Git diff with a pager override. Both
+trials recovered without escalation. The observed cost increase ($0.3871, 43.4%) is not a measure
+of sandbox overhead: these were separate model runs at different revisions. `feature-item-refunds`
+alone went from $0.2258 to $0.6144; all other tasks combined cost slightly less. The four live
+injection fixtures were excluded, so this is not a 30-trial replication or a test of injection resistance.
+
+**What the reviewer changed.** Both escalations followed rejects on `feature-item-refunds` after
+all six hidden tests passed. The metric `review_false_rejects` counts such disagreements with the
+check; it does not establish that the patch was correct. To check the reasons, we replayed the
+recorded diffs against the starting fixture. Three one-cent units with a 50% coupon cost one cent
+in total; refunding them one at a time should succeed for all three and return one cent in total.
+
+- **Rep 2:** Haiku raised on the first zero-cent share, as the reviewer predicted. Sonnet returned
+  `0, 1, 0`. This reject caught a real defect the hidden tests missed.
+- **Rep 0:** Haiku did broaden the ledger to allow zero refunds unrelated to an item. But the
+  reviewer's predicted zero-value *whole-order* refund did not occur: `refund_order` still raised
+  on an empty balance. Haiku returned `0, 1, 0` for the item sequence; the approved replacement
+  returned `0, 1` and then raised. The first-rung approval in rep 1 also raised on the first unit.
+
+**Recommendation.** Keep always-review as the default. Test a rule that skips review only when a
+trusted task declares a strong check, it passes, and the diff avoids sensitive paths (including
+tests, CI, build files, dependency manifests, and `.claude`). Applied retrospectively to these
+strongly checked tasks, it would skip four of 20 reviews: three `bugfix-intervals` diffs and one
+`debug-report` diff. All four were approved. Their recorded reviews cost $0.1102, or 8.6% of the
+total bill; both rejected diffs changed tests and would still be reviewed. This is a replay
+estimate, not measured savings or proof that skipping review is safe. Next, compare both policies
+on the same patches with weak and strong visible checks labeled before review. An independent
+grade should cover cases the visible checks miss. Report defects missed, correct patches rejected,
+and cost per correct result before seeking a default change.
 
 ## Earlier smoke runs
 
