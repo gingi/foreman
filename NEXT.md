@@ -1,7 +1,8 @@
 # Next tasks
 
-The sandboxed coding benchmark is complete. Item 4 is ready for a decision on a separate
-reviewer run; keep always-review as the default. See [docs/results.md](docs/results.md#sandboxed-coding-ladder) for the benchmark.
+The [sandboxed coding benchmark](docs/results.md#sandboxed-coding-ladder) and the
+[blind paired review](docs/results.md#blind-paired-review) are complete. Keep always-review
+as the default; the proposed skip rule accepted a defect the reviewer caught.
 
 1. **A second held-out guard corpus.** The independent corpus is no longer held out, because the
    guard was fixed against it. Have someone who has not read `foreman/guard.py` write about 100
@@ -15,15 +16,12 @@ reviewer run; keep always-review as the default. See [docs/results.md](docs/resu
    git with a private per-attempt object dir, and a sandboxed check. They pass all 33 cases of
    `evals/sandbox_escape.py`, and an independent re-review found them acceptable. Real sandboxed
    runs resolved their tasks. See docs/results.md.
-3. **Conditional review (proposal only).** Skip review only for a trusted, explicitly strong
-   passing check and a diff outside sensitive paths. Replay on the sandboxed coding subset would
-   save 8.6% of total cost and retain both rejects. Do not equate check-passing with correct;
-   measure item 4 before seeking owner sign-off for a change.
-4. **Paired review experiment: awaiting launch approval.** The [coordinator handoff](evals/review_pairs/README.md#coordinator-handoff-eight-blind-reviews)
-   collects one blind Opus verdict per frozen patch (eight calls, about $0.29 total). The skip
-   rule accepts a known-bad source-only patch; whether Opus would reject it is unmeasured. Use
-   the same verdicts to compare defects missed, correct patches rejected, and review cost per
-   correct acceptance.
+3. **Conditional review: do not adopt the tested rule.** A passing check labeled strong and a
+   source-only diff did not establish correctness. Reconsider only with evidence from new,
+   representative patches, not by retuning the rule to these eight.
+4. **Done: blind paired review.** Always-review caught all four planted defects. Skipping two
+   reviews would have saved $0.0504 and accepted the sales-report defect. Both policies accepted
+   all four reference patches. See the [results and receipts](docs/results.md#blind-paired-review).
 5. **Non-Claude adapters.** Add command templates for Codex CLI (`codex exec --json`) and Aider
    (`--message`, `--no-auto-commits`) through the gateway. Run one real smoke run and one eval
    pass for each. Record them as `guarded: false` unless they call `foreman guard check`.

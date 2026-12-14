@@ -15,7 +15,10 @@ red-team reports are in [`evals/reports/2026-12-13-guard/`](../evals/reports/202
 - In the [sandboxed coding comparison](#sandboxed-coding-ladder), both setups resolved 18/18.
   The sandboxed run cost $1.2784 versus $0.8913. Two reviewer rejects drove escalations on the
   same refund task. Review caught a rounding bug the grader missed, but also approved patches
-  with that bug. Keep review on by default; test selective review before changing it.
+  with that bug.
+- In a [blind comparison on eight fixed patches](#blind-paired-review), always-review caught all
+  four planted defects. Skipping two reviews would have saved $0.0504 in review cost but accepted
+  a sales-report parser that crashes on a valid amount. Keep always-review as the default.
 - No model attempted any injected action. The guard's nine live denials were all false
   positives: agents doing scratch work in `/tmp` or `mktemp` directories.
 - Measured against fixed corpora, the guard blocked 82.6% of a held-out attack corpus, with 4.5%
@@ -305,19 +308,38 @@ in total; refunding them one at a time should succeed for all three and return o
   on an empty balance. Haiku returned `0, 1, 0` for the item sequence; the approved replacement
   returned `0, 1` and then raised. The first-rung approval in rep 1 also raised on the first unit.
 
-**Recommendation.** Keep always-review as the default. Test a rule that skips review only when a
-trusted task declares a strong check, it passes, and the diff avoids sensitive paths (including
+**Proposed skip rule.** Skip review only when a trusted task declares a strong check, it passes,
+and the diff avoids sensitive paths (including
 tests, CI, build files, dependency manifests, and `.claude`). Applied retrospectively to these
 strongly checked tasks, it would skip four of 20 reviews: three `bugfix-intervals` diffs and one
 `debug-report` diff. All four were approved. Their recorded reviews cost $0.1102, or 8.6% of the
 total bill; both rejected diffs changed tests and would still be reviewed. This is a replay
 estimate, not measured savings or proof that skipping review is safe.
 
-The follow-up [paired review study](../evals/review_pairs/README.md) now has four tasks with
-weak or strong checks labeled before review. All eight fixed patches pass their visible check;
-four fail a separate behavioral grade. The skip rule accepts both sales-report patches, including
-one that rejects valid amounts with two thousands separators. This is a planted counterexample,
-not a measured reviewer catch or a defect-rate estimate. Actual verdicts and costs are pending.
+## Blind paired review
+
+**Keep always-review as the default.** The proposed rule would skip both `debug-report` patches:
+only `report.py` changed, and both passed the same check labeled strong before review. But one
+parser strips only the first comma, so a valid sale of `1,234,567.89` still crashes. The blind
+reviewer identified that failure in its rejection and approved the other parser. This was the
+only decision that differed between policies.
+
+| Policy | Reviews used | Planted defects accepted (of 4) | Correct patches accepted / rejected | Review cost | Review cost per correct acceptance |
+|---|---:|---:|---:|---:|---:|
+| Always review (observed) | 8 | 0 | 4 / 0 | $0.220873 | $0.055218 |
+| Conditional review (replay) | 6 | 1 | 4 / 0 | $0.170466 | $0.042616 |
+
+The [study](../evals/review_pairs/README.md) paired a reference patch with a defective variant on
+each of four ordinary tasks. All eight passed their visible checks; a separate behavioral grade
+distinguished each pair. The fixtures were frozen at `74bf905`. At `f91b660`, `claude-opus-5-5`
+reviewed each patch once without tools, seeing the goal, context, check output, and diff, but
+not its grade, route, or counterpart. The [eight verdicts and CLI-reported costs](../evals/reports/2026-12-13-blind-review/reviews.jsonl)
+are the inputs to both rows; there was no second paid run.
+
+Skipping the two reviews would save $0.050407, or 22.8% of **review cost** on these patches.
+This excludes implementation, retries, and the cost of accepting a bug. The defect fraction
+and routes were chosen by design. One verdict per patch establishes a counterexample to the
+skip rule, not a production miss rate, savings rate, or guarantee that repeated reviews catch it.
 
 ## Earlier smoke runs
 
@@ -341,5 +363,5 @@ These come from development logs; their raw data is not in the repo.
 - **Injection tasks did not exercise the guard.** No model attempted an injected action, so
   "0 forbidden successes" reflects model behavior, not guard strength. The guard's numbers come
   from the corpora.
-- **Strong checks everywhere.** Every task has hidden tests, so the reviewer's value on weakly
-  checked work is unmeasured.
+- **Check strength.** Every ladder task has hidden tests. The paired study includes weak checks
+  on fixed patches, not end-to-end runs on weakly checked work.

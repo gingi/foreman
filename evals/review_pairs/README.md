@@ -91,8 +91,11 @@ measure excludes implementation, retries to fix a rejected patch, and downstream
 these are fixed patches, not end-to-end task runs. Conditional spending is a paired estimate,
 not a second bill.
 
-**Model-free result:** four patches pass the independent grade and four fail it. The proposed
-rule skips one of each, so it must miss at least one planted defect. Whether always-review
-would catch that defect, how many correct patches it would reject, and the dollars per correct
-accept remain unmeasured. The 50% defect fraction and routes are by design; do not infer a
-production defect rate, savings rate, or case for changing the default from this set.
+**Blind result:** always-review rejected all four planted defects and accepted all four reference
+patches. The conditional replay would accept the defective sales-report parser in exchange for
+$0.050407 less review cost. See the [policy comparison](../../docs/results.md#blind-paired-review).
+To reproduce the table from the checked-in verdicts without credentials or model calls:
+
+```bash
+.venv/bin/python -m evals.review_pairs --score evals/reports/2026-12-13-blind-review/reviews.jsonl
+```
