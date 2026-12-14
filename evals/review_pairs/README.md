@@ -1,4 +1,4 @@
-# Paired review study (model-free preparation)
+# Paired review study
 
 Does skipping a review save money at the expense of accepting a defect the reviewer would have
 caught? Compare the two decisions on the **same diff and passing check**, not on two runs of an
@@ -41,12 +41,41 @@ grades, and routing. A changed fixture that no longer passes its visible check o
 produces the expected independent result stops the run. Only checked-in, ordinary coding
 fixtures are executed; do not use this validator for untrusted patches.
 
-**For a separately authorized reviewer run:** pin the checkout. Use one fresh, tool-less review
-per ID, in printed ID order, using only the stdout of `--packet <ID>`; do not give the reviewer
-the table, the validator output, its sibling patch, or access to the repository. The packet uses
-Foreman's review prompt, including goal context, the actual visible check output, and the diff.
-Record each verdict and its actual reported review cost (including any retries) once. A missing
-verdict or unknown cost leaves the comparison incomplete. No model call is needed to score.
+### Coordinator handoff: eight blind reviews
+
+Use the clean, reviewed handoff commit, which adds the job to the fixtures frozen at `74bf905`.
+From the repository root:
+
+```bash
+.venv/bin/python -m evals.review_pairs.blind          # preview only; no calls or output files
+.venv/bin/python -m evals.review_pairs.blind --run    # paid; only after separate launch approval
+```
+
+The paid command requires the `claude` CLI and the same authenticated benchmark gateway as the
+coding ladder. It validates all eight fixtures before spending, then requests `claude-opus-5-5`
+once per patch, in ascending ID order. Each call starts a fresh bare CLI with no tools or MCP
+servers, an empty working directory outside the repository, and a fresh home. Its only study
+input is the same packet as `--packet <ID>`: goal and context, actual visible check output,
+and diff. The model does not receive the ID, grade, skip decision, or sibling patch. There is
+no implementer, no feedback loop, and no retry of a billable call.
+
+**Expected total: about $0.29 for eight calls.** The [previous benchmark](../reports/2026-12-13-sandbox-eval/haiku-then-sonnet-9fadd56.jsonl)
+recorded three Opus reviews per matching task. Twice the sum of those four per-task mean charges
+is $0.2881. These packets and responses can have different lengths; this is neither a quote nor
+a limit. Use the CLI-reported costs, not the estimate, to score the study.
+
+The job writes to `evals/results/blind-review-74bf905/`. A per-ID directory reserves the call;
+`packet.txt` and raw `response.out`/`response.err` stay there for audit. Only an atomically
+published `review.json` is a completed call. Restart the **same command at the same revision**:
+it reuses completed receipts and continues with unstarted IDs. A started ID without a receipt
+stops the run, even after a timeout, invalid verdict, or unknown cost. Inspect its raw output
+and reconcile any charge before deciding what to do; do not delete the directory and retry.
+An incomplete run is not a policy comparison. The script publishes `reviews.jsonl` by rename
+only after all eight receipts validate and then prints both scores. To reproduce them offline:
+
+```bash
+.venv/bin/python -m evals.review_pairs --score evals/results/blind-review-74bf905/reviews.jsonl
+```
 
 The scorer takes one JSON object per line, for example (format only):
 

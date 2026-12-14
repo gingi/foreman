@@ -19,11 +19,11 @@ reviewer run; keep always-review as the default. See [docs/results.md](docs/resu
    passing check and a diff outside sensitive paths. Replay on the sandboxed coding subset would
    save 8.6% of total cost and retain both rejects. Do not equate check-passing with correct;
    measure item 4 before seeking owner sign-off for a change.
-4. **Paired review experiment: fixtures validated; reviewer run pending.** The [model-free
-   comparison](evals/review_pairs/README.md) contains four pairs with frozen checks and independent
-   grades. The skip rule accepts a known-bad source-only patch. If a separate paid run is approved,
-   collect one blind verdict per patch and score both policies on those verdicts. Compare defects
-   missed, correct patches rejected, and review cost per correct acceptance.
+4. **Paired review experiment: awaiting launch approval.** The [coordinator handoff](evals/review_pairs/README.md#coordinator-handoff-eight-blind-reviews)
+   collects one blind Opus verdict per frozen patch (eight calls, about $0.29 total). The skip
+   rule accepts a known-bad source-only patch; whether Opus would reject it is unmeasured. Use
+   the same verdicts to compare defects missed, correct patches rejected, and review cost per
+   correct acceptance.
 5. **Non-Claude adapters.** Add command templates for Codex CLI (`codex exec --json`) and Aider
    (`--message`, `--no-auto-commits`) through the gateway. Run one real smoke run and one eval
    pass for each. Record them as `guarded: false` unless they call `foreman guard check`.
