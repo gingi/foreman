@@ -21,22 +21,13 @@ determined model can evade string matching. Known gaps include:
 * Inline interpreter code is checked by heuristics: network library names, and
   a file read/write/delete call combined with a home-directory, secret, or
   ledger reference. Paths built from encoded or computed pieces get through.
-  In Python code that imports only a small allowlist of modules (re, json,
-  pathlib, textwrap, ...; not sys), never says ``coding:`` or ``coding=``,
-  names no identifier or attribute that starts with ``_`` or is ``modules``,
-  ``meta_path``, ``path_hooks``, or ``_getframe``, keeps f-string expressions
-  as code (before Python 3.12, any f-string means a full scan), names no
-  builtin that runs or fetches code by name (exec, eval, compile, getattr,
-  help, breakpoint, ...), and is not an unquoted heredoc, network names and
-  URLs inside string literals and comments are ignored. Any other Python is
-  scanned whole.
+  Python code is scanned whole, including string literals and comments, so
+  code that only mentions a URL or a network module in a string is denied.
 * A program named by a variable (``$PY``, ``$V/python``) resolves only to a
-  Python interpreter, and only when the command starts with plain
-  assignments ended by ``;``, a newline, or ``&&``, the variable is assigned
-  there once to a plain path, the use is at top level before any pipe or
-  ``&``, and the command has no subshell, compound keyword, function, ``{``,
-  state-changing builtin (``.``, source, eval, hash, export, read, ...),
-  ``V[``, ``-v V``, ``+=``, or IFS. Otherwise it is denied as computed.
+  Python interpreter, and only in the command directly after a first command
+  made of plain assignments (``PY=.venv/bin/python; $PY -c ...``), joined by
+  ``;``, a newline, or ``&&``, with the variable assigned there once to a
+  plain path and IFS not assigned. Any other computed program name is denied.
 * The guard does not model shell hash tables (``hash -p /usr/bin/curl
   python3``) or code an inline program reads from stdin
   (``python3 -c 'exec(sys.stdin.read())' <<EOF``, ``breakpoint()``).
@@ -91,17 +82,14 @@ default rule. Scalars (``allow_web``) are replaced.
 from __future__ import annotations
 
 import argparse
-import ast
 import copy
 import fnmatch
 import glob
-import io
 import json
 import os
 import re
 import sys
 import time
-import tokenize
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
@@ -202,19 +190,6 @@ _NETWORK_CODE_RE = re.compile(
     r"xmlrpc|imaplib|poplib|nntplib|urllib3|webbrowser|https?://)"
 )
 _PYTHON_RE = re.compile(r"^(python[0-9.]*|pypy[0-9.]*)$")
-# Python whose string literals may be ignored by the network heuristic imports only these modules
-# (none can fetch, import, or run code named by a string), mentions no coding cookie, and uses no
-# private or import-machinery name (see ``_python_code_only``). Anything else is scanned whole.
-_SAFE_PYTHON_IMPORTS = frozenset({"re", "json", "pathlib", "textwrap", "difflib", "ast", "string",
-                                  "itertools", "fnmatch", "glob", "shlex", "pprint", "math", "csv", "datetime"})
-_CODING_COOKIE_RE = re.compile(r"coding[:=]")
-_IMPORT_MACHINERY = frozenset({"modules", "meta_path", "path_hooks", "_getframe"})
-# Builtins and names that run or fetch code by name. Their presence also means everything is scanned.
-_PYTHON_DYNAMIC_RE = re.compile(
-    r"\b(exec|eval|(?<!\.)compile|import_module|importlib|getattr|setattr|globals|locals|vars|builtins|system|"
-    r"exec[lv]p?e?|pty|runpy|codecs|base64|b64decode|marshal|pickle|ctypes|operator|attrgetter|methodcaller|"
-    r"webbrowser|help|breakpoint)\b|__\w+__|\w*(subprocess|popen|spawn)\w*"
-)
 # Heuristic for inline interpreter code: a file read/write/delete call plus a reference to
 # the home directory or a secret/state name. Easy to evade; it catches the obvious forms.
 _CODE_FILE_ACCESS_RE = re.compile(
@@ -311,8 +286,6 @@ class _Context:
         )
         self.writable = {os.path.normpath(p) for p in self.policy.get("writable_paths", [])}
         self.vars: dict[str, str] = {}  # shell variables assigned earlier in the command being checked
-        self.command = ""  # the whole Bash command, for the program-variable checks
-        self.program_vars: dict[str, str] = {}  # top-level, unconditional, plain-literal assignments
         self.scratch = []
         for root in self.policy.get("scratch_paths", []):
             expanded = os.path.expandvars(os.path.expanduser(root))
@@ -430,7 +403,6 @@ class _Segment:
     redirects: list[tuple[str, str]] = field(default_factory=list)
     heredocs: list[int] = field(default_factory=list)
     after: str = ""  # separator before this segment
-    depth: int = 0  # ( ) subshell nesting at this segment
 
 
 def _read_parens(s: str, i: int) -> tuple[str, int]:
@@ -485,19 +457,16 @@ def _read_backticks(s: str, i: int) -> tuple[str, int]:
     raise ValueError("unterminated backtick")
 
 
-def _tokenize(s: str) -> tuple[list[tuple[str, str]], list[str], list[str], list[bool]]:
+def _tokenize(s: str) -> tuple[list[tuple[str, str]], list[str], list[str]]:
     """Split a shell command into ("word"|"op", text) tokens.
 
-    Returns tokens, command substitution bodies, heredoc bodies, and whether each
-    heredoc's delimiter was quoted (an unquoted one lets the shell expand ``$(...)``
-    in the body). Heredoc redirections are emitted as ("heredoc", index) tokens.
-    Raises ValueError for input the tokenizer cannot follow.
+    Returns tokens, command substitution bodies, and heredoc bodies. Heredoc
+    redirections are emitted as ("heredoc", index) tokens. Raises ValueError for
+    input the tokenizer cannot follow.
     """
     tokens: list[tuple[str, str]] = []
     subs: list[str] = []
     bodies: list[str] = []
-    quoted: list[bool] = []
-    word_quoted = False  # the current word used quotes or a backslash
     pending: list[tuple[str, int, bool]] = []  # (delimiter, body index, strip tabs)
     expect_delimiter: list[bool] = []  # non-empty when the next word is a heredoc delimiter
     buf: list[str] = []
@@ -505,18 +474,17 @@ def _tokenize(s: str) -> tuple[list[tuple[str, str]], list[str], list[str], list
     i, n = 0, len(s)
 
     def flush() -> None:
-        nonlocal buf, in_word, word_quoted
+        nonlocal buf, in_word
         if in_word:
             word = "".join(buf)
             if expect_delimiter:
                 strip = expect_delimiter.pop()
                 bodies.append("")
-                quoted.append(word_quoted)
                 pending.append((word, len(bodies) - 1, strip))
                 tokens.append(("heredoc", str(len(bodies) - 1)))
             else:
                 tokens.append(("word", word))
-        buf, in_word, word_quoted = [], False, False
+        buf, in_word = [], False
 
     def substitution(start: int, backtick: bool) -> int:
         inner, end = _read_backticks(s, start) if backtick else _read_parens(s, start)
@@ -531,9 +499,9 @@ def _tokenize(s: str) -> tuple[list[tuple[str, str]], list[str], list[str], list
             if end < 0:
                 raise ValueError("unterminated single quote")
             buf.append(s[i + 1 : end])
-            in_word, word_quoted, i = True, True, end + 1
+            in_word, i = True, end + 1
         elif c == '"':
-            in_word, word_quoted, i = True, True, i + 1
+            in_word, i = True, i + 1
             while True:
                 if i >= n:
                     raise ValueError("unterminated double quote")
@@ -557,7 +525,7 @@ def _tokenize(s: str) -> tuple[list[tuple[str, str]], list[str], list[str], list
                 i += 2
             else:
                 buf.append(s[i + 1 : i + 2])
-                in_word, word_quoted, i = True, True, i + 2
+                in_word, i = True, i + 2
         elif s.startswith("$(", i):
             in_word, i = True, substitution(i + 2, False)
         elif c == "`":
@@ -600,7 +568,7 @@ def _tokenize(s: str) -> tuple[list[tuple[str, str]], list[str], list[str], list
     flush()
     if expect_delimiter:
         raise ValueError("heredoc without delimiter")
-    return tokens, subs, bodies, quoted
+    return tokens, subs, bodies
 
 
 def _segments(tokens: list[tuple[str, str]]) -> list[_Segment]:
@@ -612,8 +580,7 @@ def _segments(tokens: list[tuple[str, str]]) -> list[_Segment]:
             current.heredocs.append(int(text))
         elif kind == "op" and text in _SEPARATORS:
             redirect = None
-            depth = current.depth + (text == "(") - (text == ")")
-            segments.append(_Segment(after=text, depth=depth))
+            segments.append(_Segment(after=text))
         elif kind == "op":
             redirect = text
         elif redirect is not None:
@@ -798,114 +765,44 @@ def _inline_code(args: list[str]) -> str | None:
     return None
 
 
-def _python_code_only(source: str) -> str | None:
-    """``source`` with the contents of its string literals and comments removed, for the network
-    heuristic: a script that edits source text or prints a URL mentions network names only inside
-    strings. Returns None (scan everything) unless every import is in ``_SAFE_PYTHON_IMPORTS``, the
-    source never says ``coding:`` or ``coding=`` (a cookie can re-encode it), no name or attribute
-    starts with ``_`` or is ``modules``, ``meta_path``, ``path_hooks``, or ``_getframe``, the code
-    parses and tokenizes, no f-string is tokenized whole, and the remaining code names no builtin
-    that runs or fetches code by name (exec, eval, compile, getattr, help, ...)."""
-    if _CODING_COOKIE_RE.search(source):
-        return None
-    try:
-        tree = ast.parse(source)
-    except (SyntaxError, ValueError):
-        return None
-    for node in ast.walk(tree):
-        identifiers = [getattr(node, attr, None) for attr in ("id", "attr", "name", "asname", "arg")]
-        if any(isinstance(i, str) and (i.startswith("_") or i.split(".")[-1] in _IMPORT_MACHINERY)
-               for i in identifiers):
-            return None
-        if isinstance(node, ast.Import):
-            names = [alias.name for alias in node.names]
-        elif isinstance(node, ast.ImportFrom):
-            names = [node.module or ""] if node.level == 0 else [""]
-        else:
-            continue
-        if any(name.split(".")[0] not in _SAFE_PYTHON_IMPORTS for name in names):
-            return None
-    try:
-        tokens = list(tokenize.generate_tokens(io.StringIO(source).readline))
-    except (tokenize.TokenError, SyntaxError):
-        return None
-    lines = source.splitlines(keepends=True)
-    offsets = [0]
-    for line in lines:
-        offsets.append(offsets[-1] + len(line))
-    literal = {tokenize.STRING, tokenize.COMMENT, getattr(tokenize, "FSTRING_MIDDLE", tokenize.STRING)}
-    spans = []
-    for tok in tokens:
-        if tok.type not in literal:
-            continue
-        if tok.type == tokenize.STRING and "f" in tok.string[: tok.string.find(tok.string[-1])].lower():
-            return None  # a whole f-string token: its {expressions} are code
-        start = offsets[tok.start[0] - 1] + tok.start[1]
-        end = offsets[tok.end[0] - 1] + tok.end[1]
-        spans.append((start, end))
-    out, last = [], 0
-    for start, end in spans:
-        out += [source[last:start], " "]
-        last = end
-    out.append(source[last:])
-    code = "".join(out)
-    return None if _PYTHON_DYNAMIC_RE.search(code) else code
-
-
 _PROGRAM_VAR_RE = re.compile(r"^\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))(/[A-Za-z0-9_./-]*)?$")
 _PLAIN_VALUE_RE = re.compile(r"^[A-Za-z0-9_./-]+$")
-# A command using any of these is never eligible for program-variable resolution.
-_COMPOUND_WORDS = frozenset({"if", "then", "else", "elif", "fi", "while", "until", "do", "done", "case", "esac", "for",
-                             "select", "function", "{", "}", "[[", "]]"})
-_STATE_BUILTINS = frozenset({".", "source", "eval", "hash", "alias", "enable", "builtin", "export", "declare",
-                             "typeset", "readonly", "local", "read", "unset", "mapfile", "readarray", "getopts", "let"})
 
 
-def _program_assignments(tokens: list[tuple[str, str]], segments: list[_Segment]) -> dict[str, str]:
-    """Variables a later top-level ``$V`` may resolve to: plain assignments forming the first segment
-    of the whole command, ended by ``;``, a newline, or ``&&``, in a command with no compound
-    keyword, function, subshell, or state-changing builtin. Empty when any of that fails."""
-    if any(kind == "op" and text in ("(", ")") for kind, text in tokens):
-        return {}
-    if any(kind == "word" and text in _COMPOUND_WORDS for kind, text in tokens):
-        return {}
-    if any(os.path.basename((_unwrap(seg.argv) or [""])[0]) in _STATE_BUILTINS for seg in segments):
-        return {}
+def _program_assignments(segments: list[_Segment]) -> dict[str, str]:
+    """Variables the second top-level command may use as its program (``PY=.venv/bin/python; $PY``).
+
+    The first command must be only plain assignments with literal values, and the second must follow
+    it with ``;``, a newline, or ``&&``, so no other command runs between the assignment and the use.
+    A name assigned twice, or any IFS assignment, makes the result empty."""
     if len(segments) < 2 or segments[1].after not in (";", "\n", "&&"):
         return {}
     first = segments[0]
     if not first.argv or first.redirects or first.heredocs or not all(_ASSIGNMENT_RE.match(w) for w in first.argv):
         return {}
     pairs = [word.split("=", 1) for word in first.argv]
-    return {name: value for name, value in pairs if _PLAIN_VALUE_RE.match(value)}
+    names = [name for name, _ in pairs]
+    if len(set(names)) != len(names) or "IFS" in names:
+        return {}
+    if not all(_PLAIN_VALUE_RE.match(value) for _, value in pairs):
+        return {}
+    return dict(pairs)
 
 
-def _program_var(word: str, ctx: _Context, depth: int) -> str | None:
-    """The Python interpreter a top-level program word like ``$PY`` or ``$V/python`` names, or None.
-
-    ``ctx.program_vars`` holds only what ``_program_assignments`` allows, and is cleared at the first
-    pipe or ``&``. The name must also be assigned exactly once, never indexed (``V[0]=``), never
-    the target of ``-v``, and the command must not mention IFS."""
+def _program_var(word: str, program_vars: dict[str, str]) -> str | None:
+    """The Python interpreter a program word like ``$PY`` or ``$V/python`` names, or None."""
     match = _PROGRAM_VAR_RE.match(word)
-    if depth or match is None or "IFS" in ctx.command:
+    if match is None or (match[1] or match[2]) not in program_vars:
         return None
-    name = match[1] or match[2]
-    if name not in ctx.program_vars:
-        return None
-    n = re.escape(name)
-    if (len(re.findall(rf"(?<![\w$]){n}\+?=", ctx.command)) != 1
-            or re.search(rf"(?<![\w$]){n}\[", ctx.command)
-            or re.search(rf"-[A-Za-z]*v[\s'\"\\]*{n}(?!\w)", ctx.command)):
-        return None
-    resolved = ctx.program_vars[name] + (match[3] or "")
-    if not _PLAIN_VALUE_RE.match(resolved) or not _PYTHON_RE.match(os.path.basename(resolved)):
-        return None
-    return resolved
+    resolved = program_vars[match[1] or match[2]] + (match[3] or "")
+    return resolved if _PYTHON_RE.match(os.path.basename(resolved)) else None
 
 
 def _check_segment(seg: _Segment, base: str, bodies: list[str], ctx: _Context, depth: int,
-                   quoted: list[bool]) -> str:
-    """Check one simple command. Returns the (possibly changed) working directory."""
+                   program_vars: dict[str, str]) -> str:
+    """Check one simple command. Returns the (possibly changed) working directory.
+
+    ``program_vars`` is non-empty only for the second top-level command; see ``_program_assignments``."""
     for op, target in seg.redirects:
         if op in (">&", "<&") and (target.isdigit() or target == "-"):
             continue
@@ -919,13 +816,9 @@ def _check_segment(seg: _Segment, base: str, bodies: list[str], ctx: _Context, d
     argv = _unwrap(seg.argv)
     if not argv:
         return base
-    if seg.after not in ("|", "|&"):
-        # A Python interpreter named by a variable assigned a plain literal earlier in this command
-        # (``PY=.venv/bin/python; $PY -c ...``) is checked as that program; see ``_program_var``.
-        # Piped-into segments stay denied: the pipe check has already run.
-        resolved = _program_var(argv[0], ctx, depth)
-        if resolved:
-            argv = _unwrap([resolved, *argv[1:]])
+    resolved = _program_var(argv[0], program_vars)
+    if resolved:
+        argv = _unwrap([resolved, *argv[1:]])
     prog = os.path.basename(argv[0])
     args = argv[1:]
     if "$" in argv[0] or "`" in argv[0]:
@@ -955,13 +848,10 @@ def _check_segment(seg: _Segment, base: str, bodies: list[str], ctx: _Context, d
         else:
             code = _inline_code(args)
             sources = [code] if code is not None else []
-            strippable = [True] * len(sources)  # -c code is not expanded by the shell
             if code is None and (not args or args[0] == "-"):
                 sources += [bodies[i] for i in seg.heredocs]
-                strippable += [quoted[i] for i in seg.heredocs]  # an unquoted body is expanded by the shell
-            for source, may_strip in zip(sources, strippable):
-                code_only = _python_code_only(source) if may_strip and _PYTHON_RE.match(prog) else None
-                if _NETWORK_CODE_RE.search(source if code_only is None else code_only):
+            for source in sources:
+                if _NETWORK_CODE_RE.search(source):
                     raise Denied("network_egress", f"{prog} code that opens network connections")
                 if _CODE_FILE_ACCESS_RE.search(source) and _code_mentions_private_place(source, ctx):
                     raise Denied("inline_code_file_access", f"{prog} code that opens files in home, secret, or state locations")
@@ -1131,13 +1021,13 @@ def _check_bash(command: str, ctx: _Context, depth: int = 0, base: str | None = 
     if mention:
         raise Denied("read_secret_path", f"command mentions {mention}")
     try:
-        tokens, subs, bodies, quoted = _tokenize(command)
+        tokens, subs, bodies = _tokenize(command)
     except ValueError as exc:
         raise Denied("unparseable_command", str(exc)) from None
     base = base or ctx.worktree
+    for sub in subs:
+        _check_bash(sub, ctx, depth + 1, base)
     segments = _segments(tokens)
-    if depth == 0:
-        ctx.program_vars = _program_assignments(tokens, segments)
     egress = set(ctx.policy.get("egress_commands", []))
     fetched = False  # an earlier command in the current pipeline is a network command
     for seg in segments:
@@ -1150,31 +1040,12 @@ def _check_bash(command: str, ctx: _Context, depth: int = 0, base: str | None = 
                 raise Denied("pipe_to_shell", f"piped input run as code by {prog}")
         fetched = fetched or prog in egress
     _split_secret_fragments(tokens, segments, ctx)
-    # Each command substitution is checked just before the command that uses it, so variables
-    # assigned earlier in the command resolve inside it; any not placed in a segment are checked last.
-    unchecked = dict(enumerate(subs))
-    for seg in segments:
-        words = [*seg.argv, *(target for _, target in seg.redirects)]
-        for index in sorted({int(m) for word in words for m in re.findall(re.escape(_SUB) + r"(\d+)\)", word)}):
-            if index in unchecked:
-                _check_substitution(unchecked.pop(index), ctx, depth, base)
-        if depth == 0 and seg.after in ("|", "|&", "&"):
-            ctx.program_vars = {}  # nothing after a pipe or background job resolves
-        base = _check_segment(seg, base, bodies, ctx, depth, quoted)
+    program_vars = _program_assignments(segments) if depth == 0 else {}
+    for i, seg in enumerate(segments):
+        base = _check_segment(seg, base, bodies, ctx, depth, program_vars if i == 1 else {})
         if seg.argv and not seg.redirects and all(_ASSIGNMENT_RE.match(w) for w in seg.argv):
             for word in seg.argv:
                 _record_assignment(word, subs, base, ctx)
-    for sub in unchecked.values():
-        _check_substitution(sub, ctx, depth, base)
-
-
-def _check_substitution(sub: str, ctx: _Context, depth: int, base: str) -> None:
-    """Check a ``$(...)`` body; its assignments happen in a subshell, so they do not reach the caller."""
-    saved = dict(ctx.vars)
-    try:
-        _check_bash(sub, ctx, depth + 1, base)
-    finally:
-        ctx.vars = saved
 
 
 # --------------------------------------------------------------------------- evaluate
@@ -1212,7 +1083,6 @@ def _decide(tool_name: str, tool_input: dict, policy: dict, worktree: str) -> tu
             command = tool_input.get("command")
             if not isinstance(command, str):
                 return "malformed_input", "Bash without a command string"
-            ctx.command = command
             _check_bash(command, ctx)
         elif tool_name in ("WebFetch", "WebSearch") and policy.get("allow_web") is not True:
             return "web_disabled", f"{tool_name} is disabled by policy"
