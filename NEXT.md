@@ -46,3 +46,11 @@ as the default; the proposed skip rule accepted a defect the reviewer caught.
 11. **Done: published.** The repository is public at github.com/gingi/foreman. Its history was
     rewritten to remove personal paths and host names. Pushes still need owner approval. Keep
     home paths and host names out of commits, docs, and `evals/reports/`.
+12. **Re-check the reviewer on known defects.** Reviewer prompt 4 (approve with notes; no
+    rejection a passing check contradicts) approved 28 of 28 replay reviews. Re-run the
+    [blind paired review](docs/results.md#blind-paired-review) with it to confirm it still rejects
+    the planted defects.
+13. **Stronger plan checks.** In the replay, every planned step passed its own check, but the final
+    hidden tests failed (20/26, 25/26). Try asking the planner to carry each interface item into
+    some step's check, or one re-plan with the failing test names. Measure each change on its own.
+    Step reviews were about two-thirds of the plan's cost; consider a cheaper reviewer for steps.

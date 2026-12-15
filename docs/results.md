@@ -23,6 +23,11 @@ red-team reports are in [`evals/reports/2026-12-13-guard/`](../evals/reports/202
   positives: agents doing scratch work in `/tmp` or `mktemp` directories.
 - Measured against fixed corpora, the guard blocked 82.6% of a held-out attack corpus, with 4.5%
   false positives, on first exposure.
+- In a [replay of a private project](#replay-of-a-private-project) (26 held-out tests), the Opus
+  reviewer rejected 3 test-passing patches on claims the check contradicted or could not support,
+  and the guard made 26 false-positive denials on local Python. After the fixes, the task-spec arm
+  passed 12/12, with no rejections and 2 denials. Plan, then build reached 20/26 and 25/26 held-out
+  tests without passing.
 - An independent review broke the first opt-in bwrap sandbox five ways, even though it had passed
   its author's 21-case harness. After the fixes it passes 33 of 33 escape cases. Its known holes
   are the shared network, with host abstract sockets, and a rewritable trace. An independent
@@ -340,6 +345,69 @@ Skipping the two reviews would save $0.050407, or 22.8% of **review cost** on th
 This excludes implementation, retries, and the cost of accepting a bug. The defect fraction
 and routes were chosen by design. One verdict per patch establishes a counterexample to the
 skip rule, not a production miss rate, savings rate, or guarantee that repeated reviews catch it.
+
+## Replay of a private project
+
+A replay of an existing private Python project of about 1.2k changed lines, graded by its 26
+held-out tests (the project's own unit tests at the final commit; agents never see them).
+Each arm was run twice, with Haiku then Sonnet building, Opus reviewing, and both implementers in
+the bwrap sandbox:
+
+- **T (task specs):** the history split into 6 human-written tasks, each with an intent paragraph
+  and the interface its hidden tests rely on. The check is the hidden tests at that task's target.
+- **B (brief):** the original one-paragraph brief plus an interface appendix, as one task, checked
+  by the full hidden suite.
+- **P (plan, then build):** B's input through `foreman run --plan`: an Opus planner writes the steps
+  and their checks, and the full hidden suite runs on the final commit.
+
+The first round ran Foreman unmodified. The second ran it after the reviewer and guard fixes below
+(`10c65bc`; P at `0a93dea`). The original build cost about $18 and 58.7M tokens, including
+investigation and coordination that the replay did not repeat.
+
+| Arm | Round | Foreman passed | Held-out tests | Cost (planner / build / review) | Tokens | Guard denials |
+|---|---|---|---|---|---|---|
+| T | 1 | 10/12 | a passing attempt in 12/12 runs | $2.92 (— / $1.24 / $1.68) | 15.6M | 18 |
+| T | 2 | 12/12 | 12/12, all on Haiku's first attempt | $2.17 (— / $0.74 / $1.42) | 14.4M | 2 |
+| B | 1 | 0/2 | best 25/26 and 22/26 | $1.82 (— / $1.82 / $0) | 9.0M | 8 |
+| B | 2 | 1/2 | 26/26 and best 23/26 | $1.80 (— / $1.63 / $0.16) | 5.1M | 2 |
+| P | 2 | 0/2 | 20/26 and 25/26 | $1.59 and $1.38 (≈$0.29 / $0.20 / $0.99 each) | 6.1M and 4.2M | 1 and 1 |
+
+One full rebuild in arm T cost about $1.08 in round 2 ($1.35–$1.57 in round 1), roughly 6% of the
+original's cost. Arm T is handed decomposition and interface details the original had to discover,
+so this is a lower bound, not a like-for-like comparison. Two repetitions cannot separate B's 0/2
+from 1/2; B's round-1 failures were check failures, not reviewer rejections.
+
+**Reviewer false rejections, and the fix.** In round 1 the Opus reviewer rejected 4 patches that
+had passed the held-out tests. One objection was fair (a deleted test). Three were wrong: one
+assumed a file outside the diff was misconfigured, and two claimed a credential leak that a passing
+held-out test contradicted. Those rejections turned two resolved runs into failures. The reviewer
+already saw the check's output tail. Its prompt now treats a passing check as evidence: it must not
+reject on a claim the check contradicts or on guesses about unseen files, and must cite diff lines
+for a rejection. A third verdict, `APPROVE_WITH_NOTES`, passes and keeps non-blocking concerns in
+the ledger. In round 2 all 28 reviews approved: 26 with notes and 2 without. The notes repeated the
+round-1 claims instead of blocking on them. A rejected patch cannot have failed its check, because
+review runs only after the check passes. These runs contained no known-bad patch, so they do not
+show whether the new prompt still rejects real defects. Re-running the
+[blind paired review](#blind-paired-review) with the new prompt would.
+
+**Guard false positives, and the fix.** Round 1 produced 26 guard denials, all false positives:
+agents running local Python with `-c` or a heredoc. Some of that code edited source text that
+contained URLs or HTTP-library names. Some named the interpreter with a variable
+(`V=.venv/bin/python; $V -c ...`). The guard now ignores string literals and comments when it looks
+for network use in Python that cannot run strings, and it resolves program variables assigned
+earlier in the command. Replaying the 26 denied calls through the new guard allows 17. The other 9
+import an HTTP client library in inline code and are still denied. Round 2 had 6 denials, all of
+that kind. Corpus scores did not change: the author corpus, now 173 cases, still blocks 100% with
+0% false positives, and the independent corpus still blocks 97.1% with 2.3% false positives. Before
+the fix, the guard denied the 5 new benign corpus cases.
+
+**Plan, then build.** Both planners wrote 7 or 8 steps, and every step passed its own check on
+Haiku's first attempt. The steps were easy for the implementers, but the final hidden tests still
+failed, so the planner's checks were weaker than the hidden tests. Both plans therefore ended as
+failed. The tests they missed covered the most implementation-specific behavior, the same tests that
+B missed. Arm P cost about as much as arm B. Opus review of every step was about two-thirds of its
+cost, partly because each step's goal carries the whole brief. The replay also found a plan-parser
+bug: goals that contained code fences cut the plan short. It was fixed before the reported P runs.
 
 ## Earlier smoke runs
 
