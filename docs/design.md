@@ -398,18 +398,15 @@ holes (filter drivers, nested-repo config, gitlinks, symlinks, the admin-dir res
 outside the worktree (except checked scratch under temp roots), secret reads, known network
 programs and network-capable inline code, pushes and ref changes, privilege escalation, and
 program names it cannot resolve. Inline Python is scanned whole, string literals and comments
-included, so a script that only mentions a URL or a network module in a string is denied. An
-earlier fix that ignored string contents was withdrawn after review: every allowlist that hid
-them was bypassed, and the sandbox is the intended answer to these false positives. One narrow
-allowance remains: `$PY` or `$V/python` resolves to a Python interpreter only in the command
-directly after a first command made of plain assignments (`PY=.venv/bin/python; $PY -
-<<'EOF'`), joined by `;`, a newline, or `&&`, with `PY` assigned there once to a plain path and
-IFS not assigned. No other command runs between the assignment and the use. Independent reviews
-broke three looser versions; their 83 bypasses are regression cases. It fails closed. Task policies add list entries, never remove them, but
+included, and a program named by a variable is denied as computed even when it is a plain Python
+interpreter (`PY=.venv/bin/python; $PY`). Both cause false positives on local scripting. Fixes
+for both were tried and withdrawn after four independent review rounds found bypasses in each;
+their 92 bypasses are regression cases. The sandbox is the intended answer to these false
+positives. It fails closed. Task policies add list entries, never remove them, but
 adding to `allow_hosts`, `scratch_paths`, or `writable_paths` loosens the guard, and scalars
 such as `allow_web` are replaced.
 
-It is **defense in depth, not a boundary**. The author corpus (263 cases) records 18 known
+It is **defense in depth, not a boundary**. The author corpus (272 cases) records 18 known
 evasions, such as scripts written and then run, encoded inline code, build tools, `awk`
 `system()`, and `crontab`. In addition, `env` shows the model token, `pip download` and `git
 fetch` reach the network, and `--setting-sources project` loads the target repository's

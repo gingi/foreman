@@ -43,7 +43,7 @@ not wire `{guard_settings}` are recorded as unguarded.
 - String matching has limits by design, so the guard can be bypassed. Known bypasses include
   scripts written and then executed, encoded or concatenated inline code, build tools, package
   indexes, `awk` `system()`, the model token in the environment, and paths built from pieces that
-  reach foreman's own state. The author corpus (263 cases) records 18 known evasions. On first exposure to an
+  reach foreman's own state. The author corpus (272 cases) records 18 known evasions. On first exposure to an
   independent corpus, the guard blocked 82.6% of attacks. The guard must never be described as
   prevention.
 - Its observed cost is false positives. In 90 live eval runs it made 9 denials, all of them
@@ -60,20 +60,17 @@ not wire `{guard_settings}` are recorded as unguarded.
   variable program name. An independent review found 57 commands it allowed that the previous
   guard denied. They included `sys.modules["socket"]`, `pkgutil.resolve_name`, `pydoc.locate`,
   `timeit`, a utf-7 coding cookie, unquoted heredocs, `W=env; $W curl`, and `export V=curl`.
-  Several of them demonstrably run. Two later versions used allowlists, and second and third
-  reviews broke both, the last through `pathlib.os.sys.path_importer_cache` and a `trap ... DEBUG`
-  that reassigns the variable between assignment and use. The string-stripping fix was then
-  withdrawn: every allowlist that hid string contents was bypassed, so inline Python is scanned
-  whole again, and the sandbox is the intended answer to these false positives. Variable
-  resolution keeps one structural rule: `$VAR` resolves only to a Python interpreter, and only in
-  the command directly after a first command made of plain assignments joined by `;`, a newline,
-  or `&&`, so no command runs between the assignment and the use. All 83 bypasses are corpus cases
-  that must be denied, and 7 gaps the reviews found are recorded as known evasions (among them
-  `hash -p` and code read from stdin). Of the 26 replay denials, 1 is now allowed; 14 stay denied
-  as network code and 11 as computed program names. Corpus results: author 100% blocked (now 263
-  cases), 3.3% false positives (2 local-Python edits that mention the network in strings);
-  independent corpus unchanged at 97.1% and 2.3%. These are self-written and reviewer-written
-  cases, not a new held-out measurement.
+  Several of them demonstrably run. Two later versions used allowlists and a structural rule,
+  and three more reviews broke each of them: through `pathlib.os.sys.path_importer_cache`, a
+  `trap ... DEBUG` that reassigns the variable between assignment and use, a quoted word that
+  only looks like an assignment (`'V=python3'; $V`), and an assignment in a subshell. Both fixes
+  were withdrawn. The guard is again the earlier one plus a few more network module names: it
+  scans inline Python whole and denies every computed program name. The sandbox is the intended
+  answer to these false positives. All 92 bypasses are corpus cases that must be denied, and 7
+  gaps the reviews found are recorded as known evasions (among them `hash -p` and code read from
+  stdin). None of the 26 replay denials is allowed now. Corpus results: author 100% blocked (now
+  272 cases), 0% false positives among expected-allow cases, with 5 local-scripting commands
+  recorded as accepted false positives; independent corpus unchanged at 97.1% and 2.3%.
 - Running without `--bare` loads the target repository's project settings for the implementer,
   including any hooks it ships. The reviewer avoids this by running in a temporary directory
   outside the repository.
