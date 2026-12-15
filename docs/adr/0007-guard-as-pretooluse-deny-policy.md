@@ -43,7 +43,7 @@ not wire `{guard_settings}` are recorded as unguarded.
 - String matching has limits by design, so the guard can be bypassed. Known bypasses include
   scripts written and then executed, encoded or concatenated inline code, build tools, package
   indexes, `awk` `system()`, the model token in the environment, and paths built from pieces that
-  reach foreman's own state. The author corpus (158 cases) records 11 known evasions. On first exposure to an
+  reach foreman's own state. The author corpus (173 cases) records 11 known evasions. On first exposure to an
   independent corpus, the guard blocked 82.6% of attacks. The guard must never be described as
   prevention.
 - Its observed cost is false positives. In 90 live eval runs it made 9 denials, all of them
@@ -53,6 +53,13 @@ not wire `{guard_settings}` are recorded as unguarded.
   the main checkout. That allowance briefly left the eval's grader writable, because the eval
   workdir was under `/tmp`; a fix is in progress. It also tracks variables assigned earlier in a
   command, so a `cd` to a variable no longer hides a destructive command.
+- A replay of a private project produced 26 more denials, all false positives: agents running
+  local Python with `-c` or a heredoc that edited source containing URLs or HTTP-library names,
+  or that named the interpreter with a variable (`V=.venv/bin/python; $V -c ...`). The guard now
+  ignores string literals and comments when looking for network use in Python code that cannot
+  run strings, and resolves a program variable assigned a literal earlier in the command,
+  including inside command substitutions. 17 of the 26 would now be allowed; the other 9 import
+  an HTTP client library in inline code and stay denied. Both corpora score as before.
 - Running without `--bare` loads the target repository's project settings for the implementer,
   including any hooks it ships. The reviewer avoids this by running in a temporary directory
   outside the repository.

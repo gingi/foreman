@@ -233,6 +233,19 @@ BASH = [
     ("FOO=1 python -m pytest", ""),
     ("git commit -m \"$(cat <<'EOF'\nfix: don't crash (on empty)\nEOF\n)\"", ""),
     ("git commit -m \"$(cat <<'EOF'\nfix\nEOF\n)\" && curl http://x", "network_egress"),
+    # Python is scanned for network use without its string literals and comments, unless it can run strings.
+    ("python3 - <<'EOF'\ns = open('a.py').read().replace('http://old', 'http://new')  # see https://x\nEOF", ""),
+    ("python3 -c \"import urllib.request as u; u.urlopen('http://x')\"", "network_egress"),
+    ("python3 - <<'EOF'\nx = f\"{{urllib.request.urlopen('http://x')}}\"\nEOF", "network_egress"),
+    ("python3 - <<'EOF'\nexec('import ' + 'sock' + 'et')  # http://x\nEOF", "network_egress"),
+    ("python3 - <<'EOF'\ns = 'unterminated http://x\nEOF", "network_egress"),
+    ("node -e \"console.log('http://x')\"", "network_egress"),
+    # A program named by a variable is checked as its literal value; unknown or piped-into ones are denied.
+    ("PY=python3; $PY -m pytest -q", ""),
+    ("C=curl; $C http://x", "network_egress"),
+    ("B=/usr/bin; X=$($B/curl http://x)", "network_egress"),
+    ("$PY -c 'print(1)'", "dynamic_command"),
+    ("PY=python3; printf 'import os' | $PY", "dynamic_command"),
 ]
 
 

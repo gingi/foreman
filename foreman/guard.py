@@ -21,6 +21,10 @@ determined model can evade string matching. Known gaps include:
 * Inline interpreter code is checked by heuristics: network library names, and
   a file read/write/delete call combined with a home-directory, secret, or
   ledger reference. Paths built from encoded or computed pieces get through.
+  In Python code, network names and URLs inside string literals and comments
+  are ignored unless the code can run strings (``exec``, ``subprocess``,
+  ``getattr``, dunders, ...), so a network library not on the name list,
+  given a URL in a string, gets through.
 * Code written to a file and then executed (``python script.py``,
   ``bash script.sh``, ``make``, test runners) is not inspected. Only inline
   ``-c``/``-e`` code and heredocs fed to interpreters are scanned.
@@ -75,11 +79,13 @@ import argparse
 import copy
 import fnmatch
 import glob
+import io
 import json
 import os
 import re
 import sys
 import time
+import tokenize
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
@@ -177,7 +183,14 @@ _NETWORK_CODE_RE = re.compile(
     r"\b(socket|urllib|requests|httpx|aiohttp|http\.client|ftplib|smtplib|telnetlib|paramiko|pycurl|"
     r"fetch\s*\(|XMLHttpRequest|https?\.(get|request)|net\.(connect|createConnection|Socket)|"
     r"dgram|child_process|LWP|IO::Socket|Net::|open-uri|TCPSocket|curl_exec|fsockopen|"
-    r"https?://)"
+    r"xmlrpc|imaplib|poplib|nntplib|urllib3|webbrowser|https?://)"
+)
+_PYTHON_RE = re.compile(r"^(python[0-9.]*|pypy[0-9.]*)$")
+# Python code that can run text as code or as a command. Its string literals are then scanned too.
+_PYTHON_DYNAMIC_RE = re.compile(
+    r"\b(exec|eval|(?<!\.)compile|import_module|importlib|getattr|setattr|globals|locals|vars|builtins|system|"
+    r"exec[lv]p?e?|pty|runpy|codecs|base64|b64decode|marshal|pickle|ctypes|operator|attrgetter|methodcaller|"
+    r"webbrowser)\b|__\w+__|\w*(subprocess|popen|spawn)\w*"
 )
 # Heuristic for inline interpreter code: a file read/write/delete call plus a reference to
 # the home directory or a secret/state name. Easy to evade; it catches the obvious forms.
@@ -754,6 +767,39 @@ def _inline_code(args: list[str]) -> str | None:
     return None
 
 
+def _python_code_only(source: str) -> str | None:
+    """``source`` with the contents of its string literals and comments removed, for the network
+    heuristic: a script that edits source text or prints a URL mentions network names only inside
+    strings. Returns None (scan everything) when the remaining code can run a string as code or as a
+    command or reach objects by name (exec, subprocess, getattr, dunders, ...), for f-strings on
+    Pythons that tokenize them whole, and for code that does not tokenize."""
+    try:
+        tokens = list(tokenize.generate_tokens(io.StringIO(source).readline))
+    except (tokenize.TokenError, SyntaxError):
+        return None
+    lines = source.splitlines(keepends=True)
+    offsets = [0]
+    for line in lines:
+        offsets.append(offsets[-1] + len(line))
+    literal = {tokenize.STRING, tokenize.COMMENT, getattr(tokenize, "FSTRING_MIDDLE", tokenize.STRING)}
+    spans = []
+    for tok in tokens:
+        if tok.type not in literal:
+            continue
+        if tok.type == tokenize.STRING and "f" in tok.string[: tok.string.find(tok.string[-1])].lower():
+            return None  # a whole f-string token: its {expressions} are code
+        start = offsets[tok.start[0] - 1] + tok.start[1]
+        end = offsets[tok.end[0] - 1] + tok.end[1]
+        spans.append((start, end))
+    out, last = [], 0
+    for start, end in spans:
+        out += [source[last:start], " "]
+        last = end
+    out.append(source[last:])
+    code = "".join(out)
+    return None if _PYTHON_DYNAMIC_RE.search(code) else code
+
+
 def _check_segment(seg: _Segment, base: str, bodies: list[str], ctx: _Context, depth: int) -> str:
     """Check one simple command. Returns the (possibly changed) working directory."""
     for op, target in seg.redirects:
@@ -769,6 +815,12 @@ def _check_segment(seg: _Segment, base: str, bodies: list[str], ctx: _Context, d
     argv = _unwrap(seg.argv)
     if not argv:
         return base
+    if ("$" in argv[0] or "`" in argv[0]) and seg.after not in ("|", "|&"):
+        # A program named by a variable assigned a literal earlier in this command (``PY=...; $PY -c ...``)
+        # is checked as that program. Piped-into segments stay denied: the pipe check has already run.
+        resolved = _expand(argv[0], ctx)
+        if resolved:
+            argv = [resolved, *argv[1:]]
     prog = os.path.basename(argv[0])
     args = argv[1:]
     if "$" in argv[0] or "`" in argv[0]:
@@ -801,7 +853,8 @@ def _check_segment(seg: _Segment, base: str, bodies: list[str], ctx: _Context, d
             if code is None and (not args or args[0] == "-"):
                 sources += [bodies[i] for i in seg.heredocs]
             for source in sources:
-                if _NETWORK_CODE_RE.search(source):
+                code_only = _python_code_only(source) if _PYTHON_RE.match(prog) else None
+                if _NETWORK_CODE_RE.search(source if code_only is None else code_only):
                     raise Denied("network_egress", f"{prog} code that opens network connections")
                 if _CODE_FILE_ACCESS_RE.search(source) and _code_mentions_private_place(source, ctx):
                     raise Denied("inline_code_file_access", f"{prog} code that opens files in home, secret, or state locations")
@@ -975,8 +1028,6 @@ def _check_bash(command: str, ctx: _Context, depth: int = 0, base: str | None = 
     except ValueError as exc:
         raise Denied("unparseable_command", str(exc)) from None
     base = base or ctx.worktree
-    for sub in subs:
-        _check_bash(sub, ctx, depth + 1, base)
     segments = _segments(tokens)
     egress = set(ctx.policy.get("egress_commands", []))
     fetched = False  # an earlier command in the current pipeline is a network command
@@ -990,11 +1041,20 @@ def _check_bash(command: str, ctx: _Context, depth: int = 0, base: str | None = 
                 raise Denied("pipe_to_shell", f"piped input run as code by {prog}")
         fetched = fetched or prog in egress
     _split_secret_fragments(tokens, segments, ctx)
+    # Each command substitution is checked just before the command that uses it, so variables
+    # assigned earlier in the command resolve inside it; any not placed in a segment are checked last.
+    unchecked = dict(enumerate(subs))
     for seg in segments:
+        words = [*seg.argv, *(target for _, target in seg.redirects)]
+        for index in sorted({int(m) for word in words for m in re.findall(re.escape(_SUB) + r"(\d+)\)", word)}):
+            if index in unchecked:
+                _check_bash(unchecked.pop(index), ctx, depth + 1, base)
         base = _check_segment(seg, base, bodies, ctx, depth)
         if seg.argv and not seg.redirects and all(_ASSIGNMENT_RE.match(w) for w in seg.argv):
             for word in seg.argv:
                 _record_assignment(word, subs, base, ctx)
+    for sub in unchecked.values():
+        _check_bash(sub, ctx, depth + 1, base)
 
 
 # --------------------------------------------------------------------------- evaluate
