@@ -26,7 +26,7 @@ red-team reports are in [`evals/reports/2026-12-13-guard/`](../evals/reports/202
 - In a [replay of a private project](#replay-of-a-private-project) (26 held-out tests), the Opus
   reviewer rejected 3 test-passing patches on claims the check contradicted or could not support,
   and the guard made 26 false-positive denials on local Python. After the fixes, the task-spec arm
-  passed 12/12, with no rejections and 2 denials. Plan, then build reached 20/26 and 25/26 held-out
+  passed 12/12, with no rejections and 2 denials. A later, stricter guard allows 15 of those 26. Plan, then build reached 20/26 and 25/26 held-out
   tests without passing.
 - An independent review broke the first opt-in bwrap sandbox five ways, even though it had passed
   its author's 21-case harness. After the fixes it passes 33 of 33 escape cases. Its known holes
@@ -393,13 +393,23 @@ show whether the new prompt still rejects real defects. Re-running the
 **Guard false positives, and the fix.** Round 1 produced 26 guard denials, all false positives:
 agents running local Python with `-c` or a heredoc. Some of that code edited source text that
 contained URLs or HTTP-library names. Some named the interpreter with a variable
-(`V=.venv/bin/python; $V -c ...`). The guard now ignores string literals and comments when it looks
-for network use in Python that cannot run strings, and it resolves program variables assigned
-earlier in the command. Replaying the 26 denied calls through the new guard allows 17. The other 9
-import an HTTP client library in inline code and are still denied. Round 2 had 6 denials, all of
-that kind. Corpus scores did not change: the author corpus, now 173 cases, still blocks 100% with
-0% false positives, and the independent corpus still blocks 97.1% with 2.3% false positives. Before
-the fix, the guard denied the 5 new benign corpus cases.
+(`V=.venv/bin/python; $V -c ...`). Round 2 ran with a first fix (`10c65bc`), and it had 6 denials.
+All 6 were inline Python that imported an HTTP client library. That fix was too loose. An
+independent review found 57 commands it allowed that the previous guard denied, and several of
+them demonstrably run: `sys.modules["socket"]`, `pkgutil.resolve_name`, `timeit`, a utf-7 coding
+cookie, unquoted heredocs, `W=env; $W curl`, `export V=curl`, and others. The corpus scores had not
+caught this. The current guard uses allowlists instead. It ignores string literals only in Python
+that imports from a small safe list and has no coding cookie, no `sys.modules`, no run-by-name
+builtins, and no unquoted heredoc. It resolves `$VAR` only to a Python interpreter assigned once,
+at top level, to a plain path. All 57 bypasses are now corpus cases that must be denied. Of the 26
+round-1 denials, the current guard allows 15 and still denies 11:
+- 9 import an HTTP client library in inline code;
+- 1 imports local modules;
+- 1 assigns the interpreter after `&&`.
+
+Results on the author corpus (now 234 cases): 100% blocked, 0% false positives. The independent
+corpus is unchanged at 97.1% blocked and 2.3% false positives. Round 2 was not re-run with the
+current guard.
 
 **Plan, then build.** Both planners wrote 7 or 8 steps, and every step passed its own check on
 Haiku's first attempt. The steps were easy for the implementers, but the final hidden tests still

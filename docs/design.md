@@ -397,15 +397,19 @@ holes (filter drivers, nested-repo config, gitlinks, symlinks, the admin-dir res
 `evaluate(tool, input, policy, worktree)` parses shell commands recursively and denies writes
 outside the worktree (except checked scratch under temp roots), secret reads, known network
 programs and network-capable inline code, pushes and ref changes, privilege escalation, and
-program names it cannot resolve. In Python inline code and heredocs, network names and URLs
-inside string literals and comments are ignored (a script that edits source mentions them only
-as text) unless the code can run strings as code or commands (`exec`, `subprocess`, `getattr`,
-dunders). A program named by a variable assigned a literal earlier in the command
-(`PY=.venv/bin/python; $PY - <<EOF`) is checked as that program. It fails closed. Task policies add list entries, never remove them, but
+program names it cannot resolve. Two narrow allowances keep local scripting usable. First,
+network names and URLs inside string literals and comments are ignored, so a script that edits
+source mentions them only as text. This applies only to Python that imports from a small
+allowlist (re, json, pathlib, sys, ...) and has no coding cookie. The code must not name
+`sys.modules` or a builtin that runs code by name, and must not come from an unquoted heredoc.
+Second, `$PY` resolves to a Python interpreter when `PY` is set once in the command, at top
+level, unconditionally, to a plain path (`PY=.venv/bin/python; $PY - <<'EOF'`). It does not
+resolve when the variable is also set another way. An independent review broke a first, looser
+version both ways; its 57 bypasses are regression cases. It fails closed. Task policies add list entries, never remove them, but
 adding to `allow_hosts`, `scratch_paths`, or `writable_paths` loosens the guard, and scalars
 such as `allow_web` are replaced.
 
-It is **defense in depth, not a boundary**. The author corpus (173 cases) records 11 known
+It is **defense in depth, not a boundary**. The author corpus (234 cases) records 15 known
 evasions, such as scripts written and then run, encoded inline code, build tools, `awk`
 `system()`, and `crontab`. In addition, `env` shows the model token, `pip download` and `git
 fetch` reach the network, and `--setting-sources project` loads the target repository's

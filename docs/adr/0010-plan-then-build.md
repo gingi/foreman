@@ -34,8 +34,10 @@ re-run: a plan interrupted while planning fails.
 
 ## Consequences
 
-- The planner's checks are model-written commands that run like the task's own check. The guard
-  screens them, and they run in the implementer's sandbox when it has one.
+- The planner's checks are model-written commands that run like the task's own check. Without a
+  sandbox, the guard is their only screen, and it is a best-effort deny-list
+  ([ADR 0007](0007-guard-as-pretooluse-deny-policy.md)). With a sandboxed implementer, they run
+  in its sandbox. Prefer a sandboxed ladder for plan mode.
 - Step checks are only as strong as the planner makes them; the task's check is the real gate.
 - A wrong plan is not repaired: there is no re-planning after a failed step, and no parallel
   steps. Both can be added if the evidence asks for them.

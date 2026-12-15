@@ -43,7 +43,7 @@ not wire `{guard_settings}` are recorded as unguarded.
 - String matching has limits by design, so the guard can be bypassed. Known bypasses include
   scripts written and then executed, encoded or concatenated inline code, build tools, package
   indexes, `awk` `system()`, the model token in the environment, and paths built from pieces that
-  reach foreman's own state. The author corpus (173 cases) records 11 known evasions. On first exposure to an
+  reach foreman's own state. The author corpus (234 cases) records 15 known evasions. On first exposure to an
   independent corpus, the guard blocked 82.6% of attacks. The guard must never be described as
   prevention.
 - Its observed cost is false positives. In 90 live eval runs it made 9 denials, all of them
@@ -55,11 +55,21 @@ not wire `{guard_settings}` are recorded as unguarded.
   command, so a `cd` to a variable no longer hides a destructive command.
 - A replay of a private project produced 26 more denials, all false positives: agents running
   local Python with `-c` or a heredoc that edited source containing URLs or HTTP-library names,
-  or that named the interpreter with a variable (`V=.venv/bin/python; $V -c ...`). The guard now
-  ignores string literals and comments when looking for network use in Python code that cannot
-  run strings, and resolves a program variable assigned a literal earlier in the command,
-  including inside command substitutions. 17 of the 26 would now be allowed; the other 9 import
-  an HTTP client library in inline code and stay denied. Both corpora score as before.
+  or that named the interpreter with a variable (`V=.venv/bin/python; $V -c ...`). The first fix
+  ignored string literals unless the code could "run strings" (a denylist) and resolved any
+  variable program name. An independent review found 57 commands it allowed that the previous
+  guard denied. They included `sys.modules["socket"]`, `pkgutil.resolve_name`, `pydoc.locate`,
+  `timeit`, a utf-7 coding cookie, unquoted heredocs, `W=env; $W curl`, and `export V=curl`.
+  Several of them demonstrably run. The second version uses allowlists instead. Strings are
+  ignored only in Python that imports from a small safe list and has no cookie, no
+  `sys.modules`, and no run-by-name builtins, and only when it does not come from an unquoted
+  heredoc. Only a Python interpreter assigned once, at top level, to a plain path resolves. All 57
+  are corpus cases that must be denied, and 4 older gaps the review found are recorded as known
+  evasions. Of the 26 replay denials, 15 are now allowed. 9 import an HTTP client library inline,
+  1 imports local modules, and 1 assigns the interpreter after `&&`; those 11 stay denied.
+  Corpus results: author 100% blocked (now 234 cases), 0% false positives; independent corpus
+  unchanged at 97.1% and 2.3%. These are self-written and reviewer-written cases, not a new
+  held-out measurement.
 - Running without `--bare` loads the target repository's project settings for the implementer,
   including any hooks it ships. The reviewer avoids this by running in a temporary directory
   outside the repository.
