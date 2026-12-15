@@ -1,6 +1,6 @@
 # Foreman: technical design
 
-Status: describes foreman 0.1.0 at commit `8ae52a3` plus the opt-in OS sandbox (2026-12-13).
+Status: describes foreman 0.1.0 with the Linux sandbox default (2026-12-15).
 Where the original plan and the code disagree, this document follows the code. Prior art is in
 [research.md](research.md), measurements in [results.md](results.md), and decisions in [adr/](adr/).
 
@@ -39,7 +39,7 @@ Cut deliberately, after a product review recommended a smaller tool:
 | UI or dashboard | `foreman show` and the trace suffice for one user; the trace maps to OpenTelemetry later ([research §3](research.md#tracing)). |
 | DAG planner | `--plan` makes one ordered list of steps and runs them in sequence: no parallel steps and no re-planning ([ADR 0010](adr/0010-plan-then-build.md)). |
 | Durable-execution engine | Two tables do not justify a server, and replay is the wrong recovery model for agent calls ([ADR 0002](adr/0002-sqlite-ledger-with-leases.md), [ADR 0003](adr/0003-at-most-once-attempts.md)). |
-| Sandbox system | Foreman wraps agents in an existing tool (bubblewrap, opt-in) rather than building one ([ADR 0009](adr/0009-bwrap-sandbox.md)). |
+| Sandbox system | Foreman wraps agents in an existing tool (bubblewrap on Linux) rather than building one ([ADR 0009](adr/0009-bwrap-sandbox.md)). |
 | Gateway or router | Availability, keys, and failover belong to a gateway ([section 5](#5-model-routing)). |
 | Multi-tenant permissions | One user, one machine. |
 | Self-improvement loop | No basis at this sample size, and it would blur what is measured. |
@@ -229,7 +229,7 @@ Layered, with no layer trusted alone ([section 7](#7-safety-and-threat-model)):
    `TMPDIR`, `TERM`, `USER`, `SHELL`, `LC_*`) plus the endpoint variables their config names;
    the model token reaches them by necessity, other credentials do not. Checks may additionally
    receive toolchain and proxy variables (`check_env_passthrough`; none in evals).
-2. **Worktree isolation**, file-level, plus the opt-in bwrap sandbox, which makes it
+2. **Worktree isolation**, file-level, plus the Linux bwrap sandbox, which makes it
    kernel-enforced (section 7).
 3. **The guard**, a PreToolUse deny policy ([ADR 0007](adr/0007-guard-as-pretooluse-deny-policy.md)).
    Each attempt's policy adds foreman's state directory and the other attempts' worktrees as
@@ -345,7 +345,7 @@ prevention may not exist and recommends least privilege, human approval, segrega
 content, and adversarial testing; **LLM06** recommends minimal tools and mediation outside the
 model. Foreman applies each partially.
 
-### Layer 1: the opt-in OS sandbox
+### Layer 1: the Linux OS sandbox
 
 With `sandbox = "bwrap"` on an agent, bubblewrap makes the kernel enforce the filesystem policy
 for the agent **and for the check and eval grading**, which also run agent-written code
@@ -388,9 +388,14 @@ effect when run unsandboxed. Remaining holes:
 - tools under HOME are hidden unless listed in `sandbox_ro_paths`;
 - the sandbox is Linux-only.
 
-It is opt-in. Without it, agents run as the user with the user's home and network. An independent
-re-review found the fixes acceptable: it reran the original exploits, and its probes for new
-holes (filter drivers, nested-repo config, gitlinks, symlinks, the admin-dir reset) were clean.
+New Linux runs default each agent to `"bwrap"` before keying and saving the configuration
+([ADR 0011](adr/0011-linux-sandbox-default.md)). Resume keeps the saved mode; a missing
+field in an older run means `"none"`. With `"none"` (the default elsewhere), agents run as
+the user with the user's home and network.
+
+An independent re-review of the opt-in sandbox found the fixes acceptable: it reran the
+original exploits, and its probes for new holes (filter drivers, nested-repo config, gitlinks,
+symlinks, the admin-dir reset) were clean.
 
 ### Layer 2: the guard
 
@@ -401,10 +406,10 @@ program names it cannot resolve. Inline Python is scanned whole, string literals
 included, and a program named by a variable is denied as computed even when it is a plain Python
 interpreter (`PY=.venv/bin/python; $PY`). Both cause false positives on local scripting. Fixes
 for both were tried and withdrawn after four independent review rounds found bypasses in each;
-their 92 bypasses are regression cases. The sandbox is the intended answer to these false
-positives. It fails closed. Task policies add list entries, never remove them, but
-adding to `allow_hosts`, `scratch_paths`, or `writable_paths` loosens the guard, and scalars
-such as `allow_web` are replaced.
+their 92 bypasses are regression cases. Filesystem isolation does not resolve these false
+positives with shared networking. The guard still fails closed. Task policies add list entries,
+never remove them, but adding to `allow_hosts`, `scratch_paths`, or `writable_paths` loosens
+the guard, and scalars such as `allow_web` are replaced.
 
 It is **defense in depth, not a boundary**. The author corpus (272 cases) records 18 known
 evasions, such as scripts written and then run, encoded inline code, build tools, `awk`
@@ -420,8 +425,8 @@ checkout; a re-run had no denials.
 
 ### Next
 
-An egress proxy so `sandbox_network = "none"` can still reach the gateway, a full sandboxed
-ladder eval, and then making the sandbox the default.
+A full sandboxed ladder eval, independent review, and owner sign-off before releasing the
+Linux default. An egress proxy for hosted models is a separate decision.
 
 ## 8. Evaluation methodology
 
@@ -507,7 +512,7 @@ Each entry is a design change forced by evidence.
 
 ## 10. Limits and next steps
 
-Limits beyond section 7: the OS sandbox is opt-in, Linux-only, shares the network by default,
+Limits beyond section 7: the OS sandbox is Linux-only, shares the network by default,
 and has no full sandboxed eval yet; one host only (SQLite locking is unreliable on network file systems;
 unlike an earlier multi-host prototype by the author, foreman stays on one machine, and leaving
 it would need a shared store and fencing beyond the ledger); a gateway 429 counts as
@@ -535,7 +540,7 @@ cost with cheap implementers. It first failed by looping without a verdict, whic
 largest error source. It may matter on weakly checked work, which the eval does not yet contain.
 
 **Is the guard a sandbox?** No. It parses strings, and the corpus records 11 evasions. The
-filesystem boundary is the opt-in bwrap sandbox. Its first version passed its author's tests and
+filesystem boundary is the Linux bwrap sandbox. Its first version passed its author's tests and
 was broken by an independent reviewer through host sockets and trusted git state; the fixed
 version passes 33 cases. The network stays open by default, so egress is still the guard's.
 

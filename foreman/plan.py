@@ -10,11 +10,12 @@ import os
 import re
 import secrets
 import shutil
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
 from foreman import PACKAGE_ROOT, agents, gitutil, sandbox, trace
-from foreman.config import DEFAULT_CHECK_ENV_PASSTHROUGH, DEFAULT_PLANNER, Task
+from foreman.config import DEFAULT_CHECK_ENV_PASSTHROUGH, DEFAULT_PLANNER, Task, set_sandbox_default
 from foreman.report import money
 from foreman.runner import (
     TAIL_CHARS,
@@ -36,7 +37,8 @@ def with_planner(config: dict[str, Any]) -> dict[str, Any]:
     """``config``, with the built-in Opus planner added if its ladder names none."""
     if config["ladder"].get("plan"):
         return config
-    name, agent = DEFAULT_PLANNER
+    name, agent = deepcopy(DEFAULT_PLANNER)
+    set_sandbox_default(agent)
     return {**config, "agents": {**config["agents"], name: agent}, "ladder": {**config["ladder"], "plan": name}}
 
 
@@ -69,6 +71,9 @@ def execute_plan(state: State, plan_id: str, config: dict[str, Any] | None = Non
     if plan["steps_json"] is None:
         if plan["state"] != "pending":
             return _end(state, plan_id, "failed", "the planner was interrupted; start a new plan")
+        # Once marked planning, the planner cannot be started again, even on resume.
+        planner = config["agents"][config["ladder"]["plan"]]
+        sandbox.require(planner.get("sandbox", "none"))
         state.ledger.update_plan(plan_id, state="planning")
         try:
             steps = _run_planner(state, plan_id, task, plan["base_sha"], config)

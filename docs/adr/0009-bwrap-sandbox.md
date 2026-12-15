@@ -5,8 +5,9 @@ Date: 2026-12-13
 ## Status
 
 Accepted (opt-in). Amended 2026-12-13 after an independent security review broke the first
-version. An independent re-review found the fixes acceptable. The default stays
-`sandbox = "none"` until a full sandboxed eval is done and the owner signs off.
+version. An independent re-review found the fixes acceptable. [ADR 0011](0011-linux-sandbox-default.md)
+changes the Linux default locally. Releasing that default still requires a full sandboxed eval
+and owner sign-off.
 
 ## Context
 

@@ -3,23 +3,28 @@
 import json
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
-from test_runner import FAKE, git, only_run
+from test_plan import only_plan, plan_env, step
+from test_runner import FAKE, config, eval_task, git, only_run
 
-from foreman import gitutil, runner, sandbox
+from foreman import evaluate, gitutil, plan, runner, sandbox
 from foreman.cli import main
+from foreman.config import load_config, load_task
 
 
 def pairs(argv, flag):
     return [(argv[i + 1], argv[i + 2]) for i, a in enumerate(argv[:-2]) if a == flag]
 
 
-def sandboxed_config(tmp_path, mode, **extra):
-    """foreman.toml with one fake agent run under bwrap (the fake agent script is bound read-only)."""
+def sandboxed_config(tmp_path, mode, sandbox_mode="bwrap", **extra):
+    """One fake agent with its script bound read-only. None omits the sandbox setting."""
     lines = [f"[agents.{mode}]", f'cmd = {json.dumps([sys.executable, FAKE, "{prompt_file}", mode])}',
-             'sandbox = "bwrap"', 'sandbox_ro_paths = ["{foreman}"]']
+             'sandbox_ro_paths = ["{foreman}"]']
+    if sandbox_mode is not None:
+        lines.append(f'sandbox = "{sandbox_mode}"')
     lines += [f"{key} = {json.dumps(value)}" for key, value in extra.items()]
     lines += ["[ladder]", f'implement = ["{mode}"]']
     path = tmp_path / "sandboxed.toml"
@@ -88,12 +93,45 @@ def test_ro_paths_that_expose_secrets_or_home_are_warned_about(tmp_path, monkeyp
     assert f"exposes {home / '.aws'}" in err and f"not exposing {tmp_path}" in err
 
 
-def test_missing_bwrap_fails_closed_before_the_agent_runs(env, monkeypatch, capsys):
+def test_platform_default_covers_builtin_ladder_and_added_planner(tmp_path, monkeypatch):
+    path = sandboxed_config(tmp_path, "good", "none")
+    for platform, expected in [("linux", "bwrap"), ("darwin", "none")]:
+        monkeypatch.setattr(sys, "platform", platform)
+        builtins = load_config(None, tmp_path)
+        assert {a.get("sandbox", "none") for a in builtins["agents"].values()} == {expected}
+        cfg = plan.with_planner(load_config(path, tmp_path))
+        assert cfg["agents"]["good"]["sandbox"] == "none"
+        assert cfg["agents"][cfg["ladder"]["plan"]].get("sandbox", "none") == expected
+
+
+def test_linux_default_keys_new_runs_without_changing_legacy_resume(env, monkeypatch):
+    tmp_path, repo, task_file = env
+    task = load_task(task_file)
+    path = sandboxed_config(tmp_path, "good", None)
+    monkeypatch.setattr(sys, "platform", "darwin")  # same omitted field as pre-default Linux
+    legacy = load_config(path, repo)
+    assert "sandbox" not in legacy["agents"]["good"]
+    state, old, _ = runner.start(task, legacy)
+    monkeypatch.setattr(sys, "platform", "linux")
+    _, current, created = runner.start(task, load_config(path, repo))
+    assert created and current["id"] != old["id"]
+    assert json.loads(current["spec_json"])["config"]["agents"]["good"]["sandbox"] == "bwrap"
+    explicit = load_config(sandboxed_config(tmp_path, "good"), repo)
+    assert runner.start(task, explicit)[1]["id"] == current["id"]
+    monkeypatch.setattr(sandbox, "_probe", lambda: "unavailable")
+    assert main(["resume", current["id"], "--repo", str(repo)]) == 2
+    assert main(["resume", old["id"], "--repo", str(repo)]) == 0
+    assert state.ledger.run(old["id"])["state"] == "passed"
+
+
+@pytest.mark.parametrize("mode", [None, "bwrap"])
+def test_missing_bwrap_fails_closed_before_the_agent_runs(env, monkeypatch, capsys, mode):
     tmp_path, repo, task = env
+    monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(sandbox.shutil, "which", lambda name, *a, **k: None)
     sandbox._probe.cache_clear()
     try:
-        assert main(["run", str(task), "--config", sandboxed_config(tmp_path, "good")]) == 2
+        assert main(["run", str(task), "--config", sandboxed_config(tmp_path, "good", mode)]) == 2
     finally:
         sandbox._probe.cache_clear()
     assert "sandbox=bwrap requested but unavailable: bwrap is not installed" in capsys.readouterr().err
@@ -102,7 +140,61 @@ def test_missing_bwrap_fails_closed_before_the_agent_runs(env, monkeypatch, caps
     assert not (tmp_path / "agent.log").exists()  # the agent never ran
 
 
+def test_unavailable_linux_default_stops_plan_and_eval(env, monkeypatch, capsys):
+    tmp_path, repo, task = env
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(sandbox, "_probe", lambda: "user namespaces unavailable")
+    cfg = config(tmp_path, ["good"], plan="plan", use_default_sandbox=True)
+    assert main(["run", str(task), "--plan", "--config", cfg]) == 2
+    _, saved = only_plan(repo)
+    assert saved["state"] == "pending"  # the planner has not started; resume remains possible
+    tasks = eval_task(tmp_path).parent
+    assert main(["eval", str(tasks), "--config", cfg]) == 2
+    assert "user namespaces unavailable" in capsys.readouterr().err
+    assert not (tasks.parent / "results").exists()
+
+
+def test_reviewer_default_checked_before_explicitly_unsandboxed_implementation(env, monkeypatch):
+    tmp_path, repo, task = env
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(sandbox, "_probe", lambda: "unavailable")
+    cfg = Path(config(tmp_path, ["good"], use_default_sandbox=True))
+    cfg.write_text(cfg.read_text().replace('[agents.good]', '[agents.good]\nsandbox = "none"'))
+    assert main(["run", str(task), "--config", str(cfg)]) == 2
+    assert only_run(repo)[2] == []
+
+
 bwrap_works = sandbox._probe() is None
+
+
+@pytest.mark.skipif(not bwrap_works, reason="bwrap is unavailable here")
+def test_linux_default_plan_runs_all_roles_and_final_check(env, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+    with tempfile.NamedTemporaryFile(dir="/tmp") as marker:
+        final = f"test ! -e {marker.name} && grep -q first steps.txt"
+        tmp_path, repo, task = plan_env(env, monkeypatch, [step("first")], final=final)
+        cfg = config(tmp_path, ["step"], plan="plan", use_default_sandbox=True)
+        assert main(["run", str(task), "--plan", "--config", cfg]) == 0
+    state, saved = only_plan(repo)
+    roles = json.loads(saved["spec_json"])["config"]["agents"]
+    assert all(roles[name]["sandbox"] == "bwrap" for name in ("plan", "step", "approve"))
+    run_id, = json.loads(saved["run_ids_json"])
+    assert runner.passed_attempt(state, run_id)["review_verdict"] == "approve"
+    assert saved["final_check_rc"] == 0
+
+
+@pytest.mark.skipif(not bwrap_works, reason="bwrap is unavailable here")
+def test_linux_default_sandboxes_eval_check_and_final_grade(env, monkeypatch):
+    tmp_path, _, _ = env
+    monkeypatch.setattr(sys, "platform", "linux")
+    task = eval_task(tmp_path) / "task.toml"
+    # The check and the independent grade both need a private /tmp.
+    cfg = load_config(sandboxed_config(tmp_path, "good", None, guarded=True), tmp_path)
+    with tempfile.NamedTemporaryFile(dir="/tmp") as marker:
+        task.write_text(task.read_text().replace('check = "', f'check = "test ! -e {marker.name} && '))
+        _, (result,) = evaluate.run_eval(task.parent.parent, cfg)
+    assert result["sandbox"] == ["bwrap"] and result["guarded"] == [True]
+    assert result["resolved"] and result["final_check_rc"] == 0
 
 
 @pytest.mark.skipif(not bwrap_works, reason="bwrap is unavailable here")

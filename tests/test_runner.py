@@ -26,12 +26,13 @@ def git(repo, *args):
     return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout.strip()
 
 
-def config(tmp_path, implement, review="approve", lease_s=60, plan=None):
-    """Write a foreman.toml whose agents are fake-agent modes; returns its path."""
+def config(tmp_path, implement, review="approve", lease_s=60, plan=None, *, use_default_sandbox=False):
+    """Most tests need unsandboxed fakes to share logs and markers outside the worktree."""
+    isolation = 'sandbox_ro_paths = ["{foreman}"]' if use_default_sandbox else 'sandbox = "none"'
     lines = [f"lease_s = {lease_s}"]
     for mode in MODES:
         lines += [f'[agents.{mode}]', f'cmd = {json.dumps([sys.executable, FAKE, "{prompt_file}", mode])}',
-                  f"env_passthrough = {json.dumps(PASSTHROUGH)}"]
+                  isolation, f"env_passthrough = {json.dumps(PASSTHROUGH)}"]
         if mode == "plan":
             lines.append('parse = "claude-json"')
     lines += ["[ladder]", f"implement = {json.dumps(implement)}"]
@@ -230,7 +231,7 @@ def test_only_hook_denials_count_as_guard_denials(env, monkeypatch):
               f" print({json.dumps(json.dumps(out))})")
     cfg = tmp_path / "claude.toml"
     cfg.write_text(f"[agents.json]\ncmd = {json.dumps([sys.executable, '-c', script])}\nparse = \"claude-json\"\n"
-                   '[ladder]\nimplement = ["json"]\n')
+                   'sandbox = "none"\n[ladder]\nimplement = ["json"]\n')
     assert main(["run", str(task), "--config", str(cfg)]) == 1  # the agent changed nothing
     state, run, attempts = only_run(repo)
     assert (attempts[0]["guard_denials"], attempts[0]["permission_denials"]) == (1, 1)

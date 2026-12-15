@@ -301,7 +301,10 @@ class Executor:
         guard_sha256 = hashlib.sha256(guard_copy.read_bytes()).hexdigest()
 
         sandbox_mode = agent.get("sandbox", "none")
-        sandbox.require(sandbox_mode)  # fail closed before anything runs
+        sandbox.require(sandbox_mode)
+        # Don't start an unsandboxed implementer if its required reviewer cannot run.
+        if reviewer := config["ladder"].get("review"):
+            sandbox.require(config["agents"][reviewer].get("sandbox", "none"))
 
         self.current = n
         self.state.ledger.insert_attempt(self.run_id, self.epoch, n=n, agent=agent_name, state="running",

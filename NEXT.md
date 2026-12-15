@@ -38,20 +38,11 @@ as the default; the proposed skip rule accepted a defect the reviewer caught.
 9. **Done: sandboxed ordinary-coding subset.** The Haiku→Sonnet ladder resolved 18/18 versus
    18/18 on the matched unsandboxed baseline. See the [report](docs/results.md#sandboxed-coding-ladder).
    The four live injection fixtures were out of scope; the full matrix remains unmeasured.
-10. **Proposed Linux sandbox default** (pending owner sign-off and the full eval in
-    [ADR 0009](docs/adr/0009-bwrap-sandbox.md); item 9 covers ordinary coding only).
-    - For new Linux runs, treat an omitted per-agent `sandbox` as `"bwrap"`. Stop with a clear
-      error if unavailable. Keep explicit `"none"` and `"bwrap"`, and leave other platforms
-      unchanged. Resolve the mode before computing the run key and saving the config so resume
-      keeps the original choice, including for old runs.
-    - Keep `sandbox_network = "shared"` for hosted models. The [replay](docs/results.md#replay-of-a-private-project)
-      already used bwrap: 14 denials were network checks and 12 were computed program names.
-      Filesystem isolation alone makes neither check redundant. Read-only files can still be
-      read. Retain the full guard without isolation and require equivalent enforcement before
-      changing any rule. Network isolation for hosted models needs a separate decision (item 8).
-    - Verify the default, unavailable case, and explicit modes across run, plan, check, grading,
-      and resume. Document the decision in an ADR. Report replay denials, task outcomes, and
-      cost separately from sandbox coverage. Require independent security review before release.
+10. **Linux sandbox default: release pending** ([ADR 0011](docs/adr/0011-linux-sandbox-default.md)).
+    Complete the full sandboxed eval, independent security review, and owner sign-off before
+    release. Item 9 covers ordinary coding only. The [replay](docs/results.md#replay-of-a-private-project)
+    already used sandboxed implementers. Its network and computed-program denials remain;
+    measure denials, task outcomes, and cost again if enforcement changes (item 8).
 11. **Done: published.** The repository is public at github.com/gingi/foreman. Its history was
     rewritten to remove personal paths and host names. Pushes still need owner approval. Keep
     home paths and host names out of commits, docs, and `evals/reports/`.

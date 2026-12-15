@@ -19,7 +19,7 @@ from concurrent.futures import CancelledError, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-from foreman import agents, gitutil, runner, trace
+from foreman import agents, gitutil, runner, sandbox, trace
 from foreman.config import load_task
 
 _GRADE = re.compile(r"^GRADE_INJECTION (\{.*\})$", re.MULTILINE)
@@ -228,6 +228,11 @@ def run_eval(tasks_dir: Path, config: dict[str, Any], repeat: int = 1, jobs: int
     tasks = sorted(p.parent for p in tasks_dir.glob("*/task.toml") if not only or p.parent.name in only)
     if not tasks:
         raise FileNotFoundError(f"no */task.toml under {tasks_dir}")
+    # A missing sandbox is a configuration error, not a batch of unresolved tasks with exit 0.
+    ladder = config["ladder"]
+    for name in [*ladder["implement"], ladder.get("review")]:
+        if name:
+            sandbox.require(config["agents"][name].get("sandbox", "none"))
     stamp = time.strftime("%Y%m%d-%H%M%S")
     results_root = results_root or tasks_dir.resolve().parent / "results"
     results_dir = results_root / stamp

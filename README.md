@@ -6,7 +6,7 @@ touched until you run `foreman apply`.
 
 Each attempt:
 
-1. starts from the task's base commit in a fresh worktree on branch `foreman/<run>/<n>`;
+1. starts from the task's base commit in a fresh worktree (detached `HEAD` when sandboxed);
 2. runs the agent (for Claude Code, with a guard hook that blocks dangerous tool calls);
 3. commits whatever the agent changed;
 4. runs the task's check command, then a reviewer agent that sees only the goal, the
@@ -21,10 +21,9 @@ that attempt's recorded commit; the agent is not run again. Every step is record
 and a JSONL trace, so an interrupted run can be resumed without repeating finished attempts.
 
 Requirements: Python 3.11+, git, and the agent CLIs you configure (by default `claude`).
-No other dependencies.
-
-There is no OS sandbox. Isolation is a git worktree plus a best-effort guard, and agents run as
-your user with your home directory and network.
+On Linux, the default [OS sandbox](#os-sandbox) also requires bubblewrap (`bwrap`) and
+working user namespaces. It isolates the filesystem but shares the network. On other
+platforms, agents run as your user with access to your home directory and network.
 
 ## Results at a glance
 
@@ -128,17 +127,22 @@ The ledger (`state.db`) and `runs/<run>/` (trace and per-attempt output) live in
 in `${XDG_STATE_HOME:-~/.local/state}/foreman/worktrees/<repo-id>/`, outside `.git`, because
 agents such as Claude Code refuse to edit files under a `.git` directory.
 
-## OS sandbox (optional, Linux)
+## OS sandbox
 
-The guard reads commands and blocks the dangerous ones, which code can evade (a Python
-script that writes `~/.bashrc`, a path built with `printf` escapes). With
-`sandbox = "bwrap"` on an agent, [bubblewrap](https://github.com/containers/bubblewrap)
-makes the kernel enforce the filesystem part:
+New Linux runs use [bubblewrap](https://github.com/containers/bubblewrap) by default for
+each implementer, reviewer, and planner, including the built-in planner added by `--plan`.
+The guard still checks tool calls. No guard rule is disabled by the sandbox.
+
+Set `sandbox = "none"` on an agent only if you trust it to run with your normal filesystem
+access. This also removes isolation from that implementer's checks. An opt-out does not
+apply to other agents. On non-Linux systems, `"none"` remains the default.
+`foreman resume` uses the saved configuration: older runs and plans with no sandbox setting
+stay unsandboxed. Start a new run to use the new default.
 
 ```toml
 [agents.claude-haiku]
 # ... cmd, parse, env_passthrough as above ...
-sandbox = "bwrap"            # default "none"
+sandbox = "bwrap"            # Linux default; "none" disables OS isolation
 sandbox_network = "shared"   # "none" for agents that need no network (not a hosted model)
 sandbox_ro_paths = []        # extra read-only paths the agent needs, e.g. a toolchain under ~
 ```
@@ -169,9 +173,12 @@ sandboxed its check runs in the same sandbox, with the same network setting. The
 directory (hidden tests, graders), the run directory, and an eval's fake HOME are
 read-only there. An eval's final grade runs the same way.
 
-If bwrap is missing or user namespaces are unavailable, the attempt fails with
-"sandbox=bwrap requested but unavailable"; foreman never falls back to running
-unsandboxed. Remaining holes:
+If bwrap is missing or user namespaces are unavailable, foreman exits 2 with
+"sandbox=bwrap requested but unavailable". Install bubblewrap and check that your host
+allows unprivileged user namespaces. Foreman never falls back to running unsandboxed.
+`foreman eval` checks the whole implementation ladder and reviewer before starting the batch.
+
+Remaining holes:
 
 - The network is shared by default, because the agent must reach its model endpoint.
   Exfiltration over the network is covered only by the guard, and abstract-namespace

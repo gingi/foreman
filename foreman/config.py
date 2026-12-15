@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import sys
 import tomllib
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -111,18 +113,26 @@ DEFAULT_CHECK_ENV_PASSTHROUGH = ["VIRTUAL_ENV", "PYTHONPATH", "JAVA_HOME", "HTTP
                                  "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"]
 
 
+def set_sandbox_default(agent: dict[str, Any]) -> None:
+    """Resolve before keying and saving new runs, never when restoring a saved config."""
+    if sys.platform == "linux":
+        agent.setdefault("sandbox", "bwrap")
+
+
 def load_config(path: str | Path | None, repo: Path) -> dict[str, Any]:
     """Load ``path``, else ``<repo>/foreman.toml``, else the built-in default."""
     if path is None and (repo / "foreman.toml").exists():
         path = repo / "foreman.toml"
     if path is None:
-        config = DEFAULT_CONFIG
+        config = deepcopy(DEFAULT_CONFIG)
     else:
         try:
             config = tomllib.loads(Path(path).read_text())
         except (OSError, tomllib.TOMLDecodeError) as exc:
             raise ConfigError(f"cannot read config {path}: {exc}") from exc
     validate_config(config)
+    for agent in config["agents"].values():
+        set_sandbox_default(agent)
     return config
 
 
