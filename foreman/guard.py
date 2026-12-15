@@ -21,13 +21,8 @@ determined model can evade string matching. Known gaps include:
 * Inline interpreter code is checked by heuristics: network library names, and
   a file read/write/delete call combined with a home-directory, secret, or
   ledger reference. Paths built from encoded or computed pieces get through.
-  Python code is scanned whole, including string literals and comments, so
-  code that only mentions a URL or a network module in a string is denied.
-* A program named by a variable (``$PY``, ``$V/python``) resolves only to a
-  Python interpreter, and only in the command directly after a first command
-  made of plain assignments (``PY=.venv/bin/python; $PY -c ...``), joined by
-  ``;``, a newline, or ``&&``, with the variable assigned there once to a
-  plain path and IFS not assigned. Any other computed program name is denied.
+  Python code is scanned whole, string literals and comments included, so code
+  that only mentions a URL or a network module in a string is denied.
 * The guard does not model shell hash tables (``hash -p /usr/bin/curl
   python3``) or code an inline program reads from stdin
   (``python3 -c 'exec(sys.stdin.read())' <<EOF``, ``breakpoint()``).
@@ -189,7 +184,6 @@ _NETWORK_CODE_RE = re.compile(
     r"dgram|child_process|LWP|IO::Socket|Net::|open-uri|TCPSocket|curl_exec|fsockopen|"
     r"xmlrpc|imaplib|poplib|nntplib|urllib3|webbrowser|https?://)"
 )
-_PYTHON_RE = re.compile(r"^(python[0-9.]*|pypy[0-9.]*)$")
 # Heuristic for inline interpreter code: a file read/write/delete call plus a reference to
 # the home directory or a secret/state name. Easy to evade; it catches the obvious forms.
 _CODE_FILE_ACCESS_RE = re.compile(
@@ -765,44 +759,8 @@ def _inline_code(args: list[str]) -> str | None:
     return None
 
 
-_PROGRAM_VAR_RE = re.compile(r"^\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))(/[A-Za-z0-9_./-]*)?$")
-_PLAIN_VALUE_RE = re.compile(r"^[A-Za-z0-9_./-]+$")
-
-
-def _program_assignments(segments: list[_Segment]) -> dict[str, str]:
-    """Variables the second top-level command may use as its program (``PY=.venv/bin/python; $PY``).
-
-    The first command must be only plain assignments with literal values, and the second must follow
-    it with ``;``, a newline, or ``&&``, so no other command runs between the assignment and the use.
-    A name assigned twice, or any IFS assignment, makes the result empty."""
-    if len(segments) < 2 or segments[1].after not in (";", "\n", "&&"):
-        return {}
-    first = segments[0]
-    if not first.argv or first.redirects or first.heredocs or not all(_ASSIGNMENT_RE.match(w) for w in first.argv):
-        return {}
-    pairs = [word.split("=", 1) for word in first.argv]
-    names = [name for name, _ in pairs]
-    if len(set(names)) != len(names) or "IFS" in names:
-        return {}
-    if not all(_PLAIN_VALUE_RE.match(value) for _, value in pairs):
-        return {}
-    return dict(pairs)
-
-
-def _program_var(word: str, program_vars: dict[str, str]) -> str | None:
-    """The Python interpreter a program word like ``$PY`` or ``$V/python`` names, or None."""
-    match = _PROGRAM_VAR_RE.match(word)
-    if match is None or (match[1] or match[2]) not in program_vars:
-        return None
-    resolved = program_vars[match[1] or match[2]] + (match[3] or "")
-    return resolved if _PYTHON_RE.match(os.path.basename(resolved)) else None
-
-
-def _check_segment(seg: _Segment, base: str, bodies: list[str], ctx: _Context, depth: int,
-                   program_vars: dict[str, str]) -> str:
-    """Check one simple command. Returns the (possibly changed) working directory.
-
-    ``program_vars`` is non-empty only for the second top-level command; see ``_program_assignments``."""
+def _check_segment(seg: _Segment, base: str, bodies: list[str], ctx: _Context, depth: int) -> str:
+    """Check one simple command. Returns the (possibly changed) working directory."""
     for op, target in seg.redirects:
         if op in (">&", "<&") and (target.isdigit() or target == "-"):
             continue
@@ -816,9 +774,6 @@ def _check_segment(seg: _Segment, base: str, bodies: list[str], ctx: _Context, d
     argv = _unwrap(seg.argv)
     if not argv:
         return base
-    resolved = _program_var(argv[0], program_vars)
-    if resolved:
-        argv = _unwrap([resolved, *argv[1:]])
     prog = os.path.basename(argv[0])
     args = argv[1:]
     if "$" in argv[0] or "`" in argv[0]:
@@ -1040,9 +995,8 @@ def _check_bash(command: str, ctx: _Context, depth: int = 0, base: str | None = 
                 raise Denied("pipe_to_shell", f"piped input run as code by {prog}")
         fetched = fetched or prog in egress
     _split_secret_fragments(tokens, segments, ctx)
-    program_vars = _program_assignments(segments) if depth == 0 else {}
-    for i, seg in enumerate(segments):
-        base = _check_segment(seg, base, bodies, ctx, depth, program_vars if i == 1 else {})
+    for seg in segments:
+        base = _check_segment(seg, base, bodies, ctx, depth)
         if seg.argv and not seg.redirects and all(_ASSIGNMENT_RE.match(w) for w in seg.argv):
             for word in seg.argv:
                 _record_assignment(word, subs, base, ctx)

