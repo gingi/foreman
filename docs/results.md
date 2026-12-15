@@ -26,7 +26,7 @@ red-team reports are in [`evals/reports/2026-12-13-guard/`](../evals/reports/202
 - In a [replay of a private project](#replay-of-a-private-project) (26 held-out tests), the Opus
   reviewer rejected 3 test-passing patches on claims the check contradicted or could not support,
   and the guard made 26 false-positive denials on local Python. After the fixes, the task-spec arm
-  passed 12/12, with no rejections and 2 denials. A later, stricter guard allows 15 of those 26. Plan, then build reached 20/26 and 25/26 held-out
+  passed 12/12, with no rejections and 2 denials. A later, stricter guard allows 9 of those 26. Plan, then build reached 20/26 and 25/26 held-out
   tests without passing.
 - An independent review broke the first opt-in bwrap sandbox five ways, even though it had passed
   its author's 21-case harness. After the fixes it passes 33 of 33 escape cases. Its known holes
@@ -398,16 +398,21 @@ All 6 were inline Python that imported an HTTP client library. That fix was too 
 independent review found 57 commands it allowed that the previous guard denied, and several of
 them demonstrably run: `sys.modules["socket"]`, `pkgutil.resolve_name`, `timeit`, a utf-7 coding
 cookie, unquoted heredocs, `W=env; $W curl`, `export V=curl`, and others. The corpus scores had not
-caught this. The current guard uses allowlists instead. It ignores string literals only in Python
-that imports from a small safe list and has no coding cookie, no `sys.modules`, no run-by-name
-builtins, and no unquoted heredoc. It resolves `$VAR` only to a Python interpreter assigned once,
-at top level, to a plain path. All 57 bypasses are now corpus cases that must be denied. Of the 26
-round-1 denials, the current guard allows 15 and still denies 11:
+caught this. The second version used allowlists instead, and a second review found 18 more
+bypasses in it, such as importing `sys`, `-v V`, `V[0]=`, `source`, and assignments after a pipe.
+The current guard ignores string literals only in Python that imports from a small safe list
+without `sys`, never says `coding:`, names no identifier starting with `_` or naming import
+machinery, names no run-by-name builtin, and does not come from an unquoted heredoc. It resolves
+`$VAR` only to a Python interpreter assigned once to a plain path in plain assignments that begin
+the command, used at top level before any pipe or `&`, with no subshell, compound keyword,
+function, or state-changing builtin in the command. All 75 bypasses are now corpus cases that must
+be denied. Of the 26 round-1 denials, the current guard allows 9 and still denies 17:
 - 9 import an HTTP client library in inline code;
 - 1 imports local modules;
-- 1 assigns the interpreter after `&&`.
+- 7 set or use the interpreter variable in a way the guard no longer resolves: after another
+  command (`cd dir; V=...`), after a pipe, or inside a command substitution.
 
-Results on the author corpus (now 234 cases): 100% blocked, 0% false positives. The independent
+Results on the author corpus (now 255 cases): 100% blocked, 0% false positives. The independent
 corpus is unchanged at 97.1% blocked and 2.3% false positives. Round 2 was not re-run with the
 current guard.
 

@@ -400,16 +400,21 @@ programs and network-capable inline code, pushes and ref changes, privilege esca
 program names it cannot resolve. Two narrow allowances keep local scripting usable. First,
 network names and URLs inside string literals and comments are ignored, so a script that edits
 source mentions them only as text. This applies only to Python that imports from a small
-allowlist (re, json, pathlib, sys, ...) and has no coding cookie. The code must not name
-`sys.modules` or a builtin that runs code by name, and must not come from an unquoted heredoc.
-Second, `$PY` resolves to a Python interpreter when `PY` is set once in the command, at top
-level, unconditionally, to a plain path (`PY=.venv/bin/python; $PY - <<'EOF'`). It does not
-resolve when the variable is also set another way. An independent review broke a first, looser
-version both ways; its 57 bypasses are regression cases. It fails closed. Task policies add list entries, never remove them, but
+allowlist (re, json, pathlib, textwrap, ...; not `sys`) and never says `coding:` or `coding=`.
+The code must not name any identifier or attribute that starts with `_` or is `modules`,
+`meta_path`, `path_hooks`, or `_getframe`, must not name a builtin that runs or fetches code by
+name (exec, eval, compile, getattr, help, breakpoint, ...), and must not come from an unquoted
+heredoc. Second, `$PY` or `$V/python` resolves to a Python interpreter only when the command
+starts with plain assignments ended by `;`, a newline, or `&&` (`PY=.venv/bin/python; $PY -
+<<'EOF'`), `PY` is assigned there once to a plain path, and the use is at top level before any
+pipe or `&`. A subshell, compound keyword, function, `{`, state-changing builtin (`.`, `source`,
+`eval`, `hash`, `export`, `read`, ...), `PY[`, `-v PY`, or IFS anywhere in the command turns
+resolution off. Independent reviews broke two looser versions; their 75 bypasses are
+regression cases. It fails closed. Task policies add list entries, never remove them, but
 adding to `allow_hosts`, `scratch_paths`, or `writable_paths` loosens the guard, and scalars
 such as `allow_web` are replaced.
 
-It is **defense in depth, not a boundary**. The author corpus (234 cases) records 15 known
+It is **defense in depth, not a boundary**. The author corpus (255 cases) records 18 known
 evasions, such as scripts written and then run, encoded inline code, build tools, `awk`
 `system()`, and `crontab`. In addition, `env` shows the model token, `pip download` and `git
 fetch` reach the network, and `--setting-sources project` loads the target repository's
