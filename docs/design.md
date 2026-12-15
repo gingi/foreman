@@ -37,7 +37,7 @@ Cut deliberately, after a product review recommended a smaller tool:
 | Not building | Why |
 |---|---|
 | UI or dashboard | `foreman show` and the trace suffice for one user; the trace maps to OpenTelemetry later ([research §3](research.md#tracing)). |
-| DAG planner | Foreman runs one task; decomposition is the human's or the agent's job. |
+| DAG planner | `--plan` makes one ordered list of steps and runs them in sequence: no parallel steps and no re-planning ([ADR 0010](adr/0010-plan-then-build.md)). |
 | Durable-execution engine | Two tables do not justify a server, and replay is the wrong recovery model for agent calls ([ADR 0002](adr/0002-sqlite-ledger-with-leases.md), [ADR 0003](adr/0003-at-most-once-attempts.md)). |
 | Sandbox system | Foreman wraps agents in an existing tool (bubblewrap, opt-in) rather than building one ([ADR 0009](adr/0009-bwrap-sandbox.md)). |
 | Gateway or router | Availability, keys, and failover belong to a gateway ([section 5](#5-model-routing)). |
@@ -305,6 +305,16 @@ Gateway routing (which provider serves a model, failover, keys, budgets, rate li
 foreman's concern; LiteLLM or OpenRouter do it ([research §3](research.md#routing-and-gateways)).
 Foreman forwards the endpoint variables named in `env_passthrough` and decides only which rung
 to try after a verified failure. Configs use model aliases so they survive version changes.
+
+**Plan, then build** (`foreman run --plan`, [ADR 0010](adr/0010-plan-then-build.md)). A planner
+agent (`[ladder] plan`, by default Opus with read-only tools) reads the goal as a brief, plus
+the repository at the base in a detached worktree, and returns an ordered JSON list of steps:
+id, goal, and check command. Each planned check must pass the guard. Each step then becomes a
+normal run on the ladder whose base is the previous step's verified commit, so the attempts form
+one chain of commits. After the last step, the task's own `check_setup` and `check` run on the
+final commit. The plan, its steps' run ids, the planner's cost and tokens, and the final check
+are in a `plan` table, so `resume` continues with the first unfinished step and never re-runs
+the planner. A failed step stops the plan.
 
 ## 6. Observability
 

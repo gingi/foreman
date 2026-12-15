@@ -253,3 +253,62 @@ def parse_verdict(text: str) -> tuple[str, str]:
     if match[2]:
         return "approve_with_notes", (match[3] or "").strip() or "no notes given"
     return "reject", (match[4] or "").strip() or "no reasons given"
+
+
+def plan_prompt(brief: str, check: str, max_steps: int) -> str:
+    return (
+        "You are planning a code change that other agents will build in steps. Your current directory is the"
+        " repository at its starting commit. Read what you need; do not change any files.\n\n"
+        "Split the brief below into an ordered list of steps. A separate agent builds each step in a fresh copy of"
+        " the repository that already contains the earlier steps' changes. Then the step's check command runs in"
+        " that directory and must exit 0 only when the step is done. Prefer checks that run tests: existing tests,"
+        " or tests the step's goal tells the agent to write (name the test file in the goal and in the check)."
+        " A check must not use the network. Make each goal self-contained: the agent sees the brief only as"
+        " background, so state the exact names, signatures, file paths, and behavior the step needs."
+        f" Use at most {max_steps} steps, and fewer when the work is small.\n\n"
+        f"When every step is done, this final check runs:\n\n    {check}\n\n"
+        f"## Brief\n\n{brief.strip()}\n\n"
+        "End your reply with the plan as one JSON code block in this form:\n\n"
+        '```json\n{"steps": [{"id": "short-kebab-id", "goal": "what to build", "check": "shell command"}]}\n```\n'
+    )
+
+
+_STEP_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
+
+
+class PlanError(Exception):
+    """The planner's reply holds no valid plan."""
+
+
+def parse_plan(text: str, max_steps: int) -> list[dict[str, str]]:
+    """The steps in the last ```json block of ``text`` that parses (else ``text`` itself), validated.
+    The JSON value is decoded from just after the opening fence, so fences inside its strings are harmless."""
+    starts = [m.end() for m in re.finditer(r"```json\s*", text)][::-1] or [0]
+    error: json.JSONDecodeError | None = None
+    for start in starts:
+        try:
+            data, _ = json.JSONDecoder().raw_decode(text, start)
+            break
+        except json.JSONDecodeError as exc:
+            error = error or exc
+    else:
+        raise PlanError(f"the plan is not valid JSON: {error}")
+    steps = data.get("steps") if isinstance(data, dict) else None
+    if not isinstance(steps, list) or not steps:
+        raise PlanError("the plan has no steps list")
+    if len(steps) > max_steps:
+        raise PlanError(f"the plan has {len(steps)} steps; the limit is {max_steps}")
+    seen = set()
+    for i, step in enumerate(steps, 1):
+        if not isinstance(step, dict) or not all(isinstance(step.get(key), str) and step[key].strip()
+                                                 for key in ("id", "goal", "check")):
+            raise PlanError(f"step {i} needs non-empty string id, goal, and check")
+        if not _STEP_ID.match(step["id"]) or step["id"] in seen:
+            raise PlanError(f"step {i} id {step['id']!r} must be unique lower-case kebab-case (at most 40 characters)")
+        seen.add(step["id"])
+    return [{key: step[key].strip() for key in ("id", "goal", "check")} for step in steps]
+
+
+def step_goal(step: dict[str, str], k: int, n: int, brief: str) -> str:
+    return (f"{step['goal']}\n\nThis is step {k} of {n} of a larger change. The earlier steps are already in your"
+            " directory. Do only this step.\n\n## Background: the whole brief\n\n" + brief.strip())

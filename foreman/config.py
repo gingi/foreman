@@ -89,6 +89,8 @@ def _claude(model: str, *tools: str, **env: str) -> dict[str, Any]:
 
 
 _IMPLEMENT_TOOLS = ("--allowedTools", "Bash,Edit,Write,Read,Glob,Grep")
+# The planner (``foreman run --plan``) reads the repository but changes nothing.
+DEFAULT_PLANNER = ("claude-opus-plan", _claude("opus", "--tools", "Read,Glob,Grep"))
 DEFAULT_CONFIG: dict[str, Any] = {
     "autonomy": "propose",
     "feedback": "tail",
@@ -96,8 +98,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "claude-haiku": _claude("haiku", *_IMPLEMENT_TOOLS),
         "claude-sonnet": _claude("sonnet", *_IMPLEMENT_TOOLS),
         "claude-opus-review": _claude("opus", "--tools", "", CLAUDE_CODE_MAX_OUTPUT_TOKENS="6000"),
+        DEFAULT_PLANNER[0]: DEFAULT_PLANNER[1],
     },
-    "ladder": {"implement": ["claude-haiku", "claude-sonnet"], "review": "claude-opus-review"},
+    "ladder": {"implement": ["claude-haiku", "claude-sonnet"], "review": "claude-opus-review",
+               "plan": DEFAULT_PLANNER[0]},
 }
 
 
@@ -128,7 +132,7 @@ def validate_config(config: dict[str, Any]) -> None:
     implement = ladder.get("implement", [])
     if not implement:
         raise ConfigError("config needs a non-empty [ladder] implement list")
-    names = list(implement) + ([ladder["review"]] if ladder.get("review") else [])
+    names = list(implement) + [ladder[role] for role in ("review", "plan") if ladder.get(role)]
     for name in names:
         agent = agents.get(name)
         if agent is None:
@@ -148,6 +152,9 @@ def validate_config(config: dict[str, Any]) -> None:
         raise ConfigError("check_env_passthrough must be a list of variable names")
     if config.get("feedback", "tail") not in ("tail", "none"):
         raise ConfigError("feedback must be 'tail' or 'none'")
+    max_steps = config.get("plan_max_steps", 8)
+    if not isinstance(max_steps, int) or isinstance(max_steps, bool) or max_steps < 1:
+        raise ConfigError("plan_max_steps must be a positive integer")
 
 
 def is_guarded(agent: dict[str, Any]) -> bool:

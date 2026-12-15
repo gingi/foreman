@@ -51,6 +51,25 @@ CREATE TABLE IF NOT EXISTS attempt (
     failure TEXT,
     PRIMARY KEY (run_id, n)
 );
+CREATE TABLE IF NOT EXISTS plan (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    base_sha TEXT NOT NULL,
+    state TEXT NOT NULL,
+    planner TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    cost_usd REAL,
+    tokens_in INTEGER,
+    tokens_out INTEGER,
+    wall_s REAL,
+    steps_json TEXT,
+    run_ids_json TEXT NOT NULL DEFAULT '[]',
+    final_commit TEXT,
+    final_check_rc INTEGER,
+    failure TEXT,
+    spec_json TEXT NOT NULL
+);
 """
 
 ACTIVE_ATTEMPT_STATES = ("running", "checking", "reviewing")
@@ -162,6 +181,26 @@ class Ledger:
         """The human approval gate; not fenced because a passed run has no executor."""
         with self._tx() as conn:
             conn.execute("UPDATE run SET state='applied', updated_at=? WHERE id=? AND state='passed'", (time.time(), run_id))
+
+    # -- plans --------------------------------------------------------------
+    # A plan is executed by one process at a time; its writes are not fenced. Each step is a run
+    # with its own lease.
+
+    def create_plan(self, plan_id: str, task_id: str, base_sha: str, planner: str, spec: dict[str, Any]) -> None:
+        now = time.time()
+        with self._tx() as conn:
+            conn.execute("INSERT INTO plan (id, task_id, base_sha, state, planner, created_at, updated_at, spec_json)"
+                         " VALUES (?, ?, ?, 'pending', ?, ?, ?, ?)",
+                         (plan_id, task_id, base_sha, planner, now, now, json.dumps(spec)))
+
+    def plan(self, plan_id: str) -> sqlite3.Row | None:
+        with closing(self._connect()) as conn:
+            return conn.execute("SELECT * FROM plan WHERE id=?", (plan_id,)).fetchone()
+
+    def update_plan(self, plan_id: str, **fields: Any) -> None:
+        fields["updated_at"] = time.time()
+        with self._tx() as conn:
+            _update(conn, "plan", "id=?", (plan_id,), fields)
 
     # -- attempts -------------------------------------------------------------
 

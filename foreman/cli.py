@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -29,6 +30,14 @@ def cmd_run(args: argparse.Namespace) -> int:
     if config.get("autonomy") == "apply":
         print("warning: autonomy = \"apply\": a passing result is merged into your current branch without review",
               file=sys.stderr)
+    if args.plan:
+        from foreman import plan
+
+        config = plan.with_planner(config)
+        state, plan_id = plan.start_plan(task, config)
+        print(f"Started plan {plan_id}; follow it with `foreman show {plan_id}`.", file=sys.stderr)
+        final = plan.execute_plan(state, plan_id, config=config)
+        return _finish_plan(state, plan_id, final, config)
     state, run, created = runner.start(task, config, new=args.new)
     if not created:
         print(f"Run {run['id']} already exists for this task, base, and ladder (state {run['state']}).")
@@ -42,8 +51,22 @@ def cmd_run(args: argparse.Namespace) -> int:
     return _finish(state, run["id"], final, config)
 
 
+def _finish_plan(state: runner.State, plan_id: str, final: str, config: dict) -> int:
+    from foreman import plan
+
+    print(plan.show_plan(state, plan_id))
+    if final == "passed" and config.get("autonomy") == "apply":
+        print(runner.apply(state, json.loads(state.ledger.plan(plan_id)["run_ids_json"])[-1]))
+    return _exit_code(final)
+
+
 def cmd_resume(args: argparse.Namespace) -> int:
     state = runner.open_state(Path(args.repo))
+    from foreman import plan
+
+    if plan.is_plan(state, args.run):
+        final = plan.execute_plan(state, args.run)
+        return _finish_plan(state, args.run, final, json.loads(state.ledger.plan(args.run)["spec_json"])["config"])
     executor = runner.Executor(state, args.run)
     final = executor.execute()
     return _finish(state, args.run, final, executor.config)
@@ -56,7 +79,10 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 
 def cmd_show(args: argparse.Namespace) -> int:
-    print(report.show(runner.open_state(Path(args.repo)), args.run))
+    from foreman import plan
+
+    state = runner.open_state(Path(args.repo))
+    print(plan.show_plan(state, args.run) if plan.is_plan(state, args.run) else report.show(state, args.run))
     return 0
 
 
@@ -106,9 +132,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("task", help="path to task.toml")
     p.add_argument("--config", help="foreman.toml (default: <repo>/foreman.toml, else built-in ladder)")
     p.add_argument("--new", action="store_true", help="start a new run even if an identical one exists")
+    p.add_argument("--plan", action="store_true",
+                   help="plan, then build: a planner splits the goal into steps, each run in order on the ladder")
     p.set_defaults(func=cmd_run)
 
-    p = sub.add_parser("resume", parents=[repo], help="continue an interrupted run")
+    p = sub.add_parser("resume", parents=[repo], help="continue an interrupted run or plan")
     p.add_argument("run")
     p.set_defaults(func=cmd_resume)
 

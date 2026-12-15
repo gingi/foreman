@@ -46,6 +46,7 @@ foreman show <run>            # timeline: attempts, cost, check, review, guard d
 foreman apply <run> --patch   # print the passing diff
 foreman apply <run>           # merge it into your current branch (--no-ff)
 foreman resume <run>          # continue an interrupted run
+foreman run task.toml --plan  # plan, then build: split the goal into checked steps first
 foreman gc [--days 7]         # remove finished worktrees and old attempt branches
 foreman eval evals/tasks --repeat 3 --jobs 4
 ```
@@ -90,6 +91,13 @@ env = { CLAUDE_CODE_MAX_OUTPUT_TOKENS = "6000" }   # caps a reviewer that ramble
 implement = ["claude-haiku", "claude-sonnet"]
 review = "claude-opus-review"
 ```
+
+With `--plan`, the goal is a brief for a planner agent (`plan = "<agent>"` in `[ladder]`; by
+default Opus with read-only tools). It writes an ordered list of steps, each with a goal and a
+check command. Each step runs on the ladder from the previous step's verified commit; then the
+task's own check runs on the result. `foreman show <plan>` lists the steps and the planner's cost;
+`foreman resume <plan>` continues an interrupted plan; `foreman apply <last step's run>` merges
+every step. `plan_max_steps` (default 8) caps the plan. See [ADR 0010](docs/adr/0010-plan-then-build.md).
 
 Any CLI agent works: `cmd` placeholders are `{prompt}`, `{prompt_file}`, `{worktree}`,
 `{guard_settings}`, and `{foreman}`. Use `parse = "none"` for agents without Claude's JSON

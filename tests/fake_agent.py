@@ -16,6 +16,8 @@ Implementer modes edit calc.py in the current directory (the attempt's worktree)
   commondir  fix add() and repoint its git dir's commondir file at a planted directory
   dumpenv    fix add() and write its environment to env.json
   shadow     "fix" add() wrongly and plant a unittest/ package that always succeeds
+  step       append the first line of its goal to steps.txt (plan tests)
+Planner mode plan prints Claude-style JSON whose result ends with the plan in $FAKE_PLAN.
 Reviewer modes print a verdict: approve, notes (approve with notes), reject; ramble prints a fake tool
 call and no verdict.
 
@@ -87,7 +89,15 @@ elif mode == "shadow":
     Path("unittest/__main__.py").write_text("print('OK')\n")
     mode = "wrong"
 
-if mode == "good":
+if mode == "step":
+    goal = Path(prompt_file).read_text().split("## Goal\n\n", 1)[1].splitlines()[0]
+    with open("steps.txt", "a") as f:
+        f.write(goal + "\n")
+elif mode == "plan":
+    result = "Here is the plan.\n```json\n" + os.environ["FAKE_PLAN"] + "\n```"
+    print(json.dumps({"result": result, "total_cost_usd": 0.25, "num_turns": 3, "is_error": False,
+                      "usage": {"input_tokens": 100, "output_tokens": 40}}))
+elif mode == "good":
     Path("calc.py").write_text("def add(a, b):\n    return a + b\n")
     Path("__pycache__").mkdir(exist_ok=True)  # bytecode caches foreman must not commit
     Path("__pycache__/calc.cpython-312.pyc").write_bytes(b"\x00junk")

@@ -15,7 +15,7 @@ def _clock(ts: float | None, date: bool = False) -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S" if date else "%H:%M:%S", time.localtime(ts))
 
 
-def _money(value: float | None) -> str:
+def money(value: float | None) -> str:
     return "-" if value is None else f"${value:.4f}"
 
 
@@ -29,7 +29,7 @@ def status(state: State) -> str:
     for run in state.ledger.runs():
         attempts = state.ledger.attempts(run["id"])
         rows.append((run["id"], run["task_id"], run["state"], str(len(attempts)),
-                     _money(_total_cost(attempts)), _clock(run["updated_at"], date=True)))
+                     money(_total_cost(attempts)), _clock(run["updated_at"], date=True)))
     if len(rows) == 1:
         return "No runs yet. Start one with: foreman run <task.toml>"
     widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
@@ -56,7 +56,7 @@ def _event_lines(e: dict[str, Any]) -> list[str]:
         feedback = ", with previous failure as feedback" if e.get("feedback") else ""
         text = f"{tag}attempt started: agent {e.get('agent')} ({guard}){feedback}"
     elif kind == "agent_finished":
-        parts = [f"rc={e.get('rc')}", _money(e.get("cost_usd")), f"{e.get('wall_s')}s"]
+        parts = [f"rc={e.get('rc')}", money(e.get("cost_usd")), f"{e.get('wall_s')}s"]
         if e.get("turns") is not None:
             parts.append(f"{e['turns']} turns")
         if e.get("tokens_in") is not None:
@@ -76,7 +76,7 @@ def _event_lines(e: dict[str, Any]) -> list[str]:
         verdict = str(e.get("verdict", "")).upper()
         same = " [same model as implementer]" if e.get("same_model") else ""
         tries = f" after {e['tries']} tries" if (e.get("tries") or 1) > 1 else ""
-        text = f"{tag}review by {e.get('reviewer')}: {verdict}{tries}{same} {_money(e.get('cost_usd'))}"
+        text = f"{tag}review by {e.get('reviewer')}: {verdict}{tries}{same} {money(e.get('cost_usd'))}"
         if e.get("reasons"):
             label = "notes" if e.get("verdict") == "approve_with_notes" else "reasons"
             text += f"\n{'':12}{label}: {e['reasons'][:400]}"
@@ -114,8 +114,8 @@ def show(state: State, run_id: str) -> str:
         lines += _event_lines(event)
     lines += ["", "Attempts:"]
     for a in attempts:
-        lines.append(f"  #{a['n']} {a['agent']:<20} {a['state']:<13} {_money(a['cost_usd']):>9}  {a['branch']}")
-    lines += ["", (f"Total cost {_money(_total_cost(attempts))}, {len(attempts)} attempts, {denials} guard denials,"
+        lines.append(f"  #{a['n']} {a['agent']:<20} {a['state']:<13} {money(a['cost_usd']):>9}  {a['branch']}")
+    lines += ["", (f"Total cost {money(_total_cost(attempts))}, {len(attempts)} attempts, {denials} guard denials,"
                    f" {other} other permission denials, {review_errors} review errors.")]
     hint = {
         "passed": f"Review with `foreman apply {run_id} --patch`; merge with `foreman apply {run_id}`.",

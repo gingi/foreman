@@ -18,23 +18,27 @@ from foreman.ledger import SCHEMA, Ledger
 
 FAKE = str(PACKAGE_ROOT / "tests" / "fake_agent.py")
 MODES = ("good", "wrong", "crash", "hang-once", "approve", "notes", "reject", "ramble", "tamper", "bg-tamper", "dumpenv",
-         "shadow", "hijack", "commondir")
-PASSTHROUGH = ["FAKE_AGENT_LOG", "FAKE_HANG_MARKER", "FAKE_REVIEW_OK"]
+         "shadow", "hijack", "commondir", "step", "plan")
+PASSTHROUGH = ["FAKE_AGENT_LOG", "FAKE_HANG_MARKER", "FAKE_REVIEW_OK", "FAKE_PLAN"]
 
 
 def git(repo, *args):
     return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout.strip()
 
 
-def config(tmp_path, implement, review="approve", lease_s=60):
-    """Write a foreman.toml whose agents are fake-agent modes; returns (path, parsed dict)."""
+def config(tmp_path, implement, review="approve", lease_s=60, plan=None):
+    """Write a foreman.toml whose agents are fake-agent modes; returns its path."""
     lines = [f"lease_s = {lease_s}"]
     for mode in MODES:
         lines += [f'[agents.{mode}]', f'cmd = {json.dumps([sys.executable, FAKE, "{prompt_file}", mode])}',
                   f"env_passthrough = {json.dumps(PASSTHROUGH)}"]
+        if mode == "plan":
+            lines.append('parse = "claude-json"')
     lines += ["[ladder]", f"implement = {json.dumps(implement)}"]
     if review:
         lines.append(f'review = "{review}"')
+    if plan:
+        lines.append(f'plan = "{plan}"')
     path = tmp_path / "foreman.toml"
     path.write_text("\n".join(lines) + "\n")
     return str(path)
@@ -120,7 +124,7 @@ def test_reviewer_rejection_escalates_and_exhausted_ladder_fails(env):
 def test_approval_with_notes_passes_and_records_the_notes(env, capsys):
     tmp_path, repo, task = env
     assert main(["run", str(task), "--config", config(tmp_path, ["good"], review="notes")]) == 0
-    state, run, attempts = only_run(repo)
+    _, run, attempts = only_run(repo)
     assert run["state"] == "passed" and len(attempts) == 1
     assert (attempts[0]["review_verdict"], attempts[0]["review_notes"]) == (
         "approve_with_notes", "the new branch has no test")
