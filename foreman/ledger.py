@@ -111,7 +111,11 @@ class Ledger:
             conn.executescript(SCHEMA)
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(attempt)")}
             if "review_notes" not in columns:  # ledgers created before APPROVE_WITH_NOTES
-                conn.execute("ALTER TABLE attempt ADD COLUMN review_notes TEXT")
+                try:
+                    conn.execute("ALTER TABLE attempt ADD COLUMN review_notes TEXT")
+                except sqlite3.OperationalError as exc:  # another process added it first
+                    if "duplicate column" not in str(exc):
+                        raise
 
     def _connect(self) -> sqlite3.Connection:
         # A connection per operation keeps the ledger safe to use from the heartbeat thread.
