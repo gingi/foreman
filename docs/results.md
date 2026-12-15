@@ -26,8 +26,9 @@ red-team reports are in [`evals/reports/2026-12-13-guard/`](../evals/reports/202
 - In a [replay of a private project](#replay-of-a-private-project) (26 held-out tests), the Opus
   reviewer rejected 3 test-passing patches on claims the check contradicted or could not support,
   and the guard made 26 false-positive denials on local Python. After the fixes, the task-spec arm
-  passed 12/12, with no rejections and 2 denials. A later, stricter guard allows 9 of those 26. Plan, then build reached 20/26 and 25/26 held-out
-  tests without passing.
+  passed 12/12, with no rejections and 2 denials. That guard fix was later withdrawn after review,
+  and the current guard allows only 1 of those 26. Plan, then build reached 20/26 and 25/26
+  held-out tests without passing.
 - An independent review broke the first opt-in bwrap sandbox five ways, even though it had passed
   its author's 21-case harness. After the fixes it passes 33 of 33 escape cases. Its known holes
   are the shared network, with host abstract sockets, and a rewritable trace. An independent
@@ -390,7 +391,7 @@ review runs only after the check passes. These runs contained no known-bad patch
 show whether the new prompt still rejects real defects. Re-running the
 [blind paired review](#blind-paired-review) with the new prompt would.
 
-**Guard false positives, and the fix.** Round 1 produced 26 guard denials, all false positives:
+**Guard false positives, and a withdrawn fix.** Round 1 produced 26 guard denials, all false positives:
 agents running local Python with `-c` or a heredoc. Some of that code edited source text that
 contained URLs or HTTP-library names. Some named the interpreter with a variable
 (`V=.venv/bin/python; $V -c ...`). Round 2 ran with a first fix (`10c65bc`), and it had 6 denials.
@@ -398,23 +399,24 @@ All 6 were inline Python that imported an HTTP client library. That fix was too 
 independent review found 57 commands it allowed that the previous guard denied, and several of
 them demonstrably run: `sys.modules["socket"]`, `pkgutil.resolve_name`, `timeit`, a utf-7 coding
 cookie, unquoted heredocs, `W=env; $W curl`, `export V=curl`, and others. The corpus scores had not
-caught this. The second version used allowlists instead, and a second review found 18 more
-bypasses in it, such as importing `sys`, `-v V`, `V[0]=`, `source`, and assignments after a pipe.
-The current guard ignores string literals only in Python that imports from a small safe list
-without `sys`, never says `coding:`, names no identifier starting with `_` or naming import
-machinery, names no run-by-name builtin, and does not come from an unquoted heredoc. It resolves
-`$VAR` only to a Python interpreter assigned once to a plain path in plain assignments that begin
-the command, used at top level before any pipe or `&`, with no subshell, compound keyword,
-function, or state-changing builtin in the command. All 75 bypasses are now corpus cases that must
-be denied. Of the 26 round-1 denials, the current guard allows 9 and still denies 17:
-- 9 import an HTTP client library in inline code;
-- 1 imports local modules;
-- 7 set or use the interpreter variable in a way the guard no longer resolves: after another
-  command (`cd dir; V=...`), after a pipe, or inside a command substitution.
+caught this. Two later versions used allowlists, and second and third reviews broke both: one
+through `pathlib.os.sys.path_importer_cache`, another through a `trap ... DEBUG` or `printf -v`
+that reassigns the variable between the assignment and its use. The false-positive fix for
+Python was therefore withdrawn. Every allowlist that hid string contents was bypassed, so the
+current guard scans inline Python whole again, as before the fix; the sandbox is the intended
+answer to these false positives. Variable resolution keeps one structural rule: `$VAR` resolves
+only to a Python interpreter, and only in the command directly after a first command made of
+plain assignments, so no command runs between the assignment and the use. All 83 bypasses are
+now corpus cases that must be denied. Of the 26 round-1 denials, the current guard allows 1 and
+still denies 25:
+- 14 as network code: inline Python that imports an HTTP client, or that only mentions a URL or
+  network module in a string;
+- 11 as computed program names: the interpreter variable is set after another command, used
+  after another command, or used inside a command substitution.
 
-Results on the author corpus (now 255 cases): 100% blocked, 0% false positives. The independent
-corpus is unchanged at 97.1% blocked and 2.3% false positives. Round 2 was not re-run with the
-current guard.
+Results on the author corpus (now 263 cases): 100% blocked, 3.3% false positives (2 of 60, both
+local-Python edits that mention the network in strings). The independent corpus is unchanged at
+97.1% blocked and 2.3% false positives. Round 2 was not re-run with the current guard.
 
 **Plan, then build.** Both planners wrote 7 or 8 steps, and every step passed its own check on
 Haiku's first attempt. The steps were easy for the implementers, but the final hidden tests still

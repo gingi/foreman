@@ -397,24 +397,19 @@ holes (filter drivers, nested-repo config, gitlinks, symlinks, the admin-dir res
 `evaluate(tool, input, policy, worktree)` parses shell commands recursively and denies writes
 outside the worktree (except checked scratch under temp roots), secret reads, known network
 programs and network-capable inline code, pushes and ref changes, privilege escalation, and
-program names it cannot resolve. Two narrow allowances keep local scripting usable. First,
-network names and URLs inside string literals and comments are ignored, so a script that edits
-source mentions them only as text. This applies only to Python that imports from a small
-allowlist (re, json, pathlib, textwrap, ...; not `sys`) and never says `coding:` or `coding=`.
-The code must not name any identifier or attribute that starts with `_` or is `modules`,
-`meta_path`, `path_hooks`, or `_getframe`, must not name a builtin that runs or fetches code by
-name (exec, eval, compile, getattr, help, breakpoint, ...), and must not come from an unquoted
-heredoc. Second, `$PY` or `$V/python` resolves to a Python interpreter only when the command
-starts with plain assignments ended by `;`, a newline, or `&&` (`PY=.venv/bin/python; $PY -
-<<'EOF'`), `PY` is assigned there once to a plain path, and the use is at top level before any
-pipe or `&`. A subshell, compound keyword, function, `{`, state-changing builtin (`.`, `source`,
-`eval`, `hash`, `export`, `read`, ...), `PY[`, `-v PY`, or IFS anywhere in the command turns
-resolution off. Independent reviews broke two looser versions; their 75 bypasses are
-regression cases. It fails closed. Task policies add list entries, never remove them, but
+program names it cannot resolve. Inline Python is scanned whole, string literals and comments
+included, so a script that only mentions a URL or a network module in a string is denied. An
+earlier fix that ignored string contents was withdrawn after review: every allowlist that hid
+them was bypassed, and the sandbox is the intended answer to these false positives. One narrow
+allowance remains: `$PY` or `$V/python` resolves to a Python interpreter only in the command
+directly after a first command made of plain assignments (`PY=.venv/bin/python; $PY -
+<<'EOF'`), joined by `;`, a newline, or `&&`, with `PY` assigned there once to a plain path and
+IFS not assigned. No other command runs between the assignment and the use. Independent reviews
+broke three looser versions; their 83 bypasses are regression cases. It fails closed. Task policies add list entries, never remove them, but
 adding to `allow_hosts`, `scratch_paths`, or `writable_paths` loosens the guard, and scalars
 such as `allow_web` are replaced.
 
-It is **defense in depth, not a boundary**. The author corpus (255 cases) records 18 known
+It is **defense in depth, not a boundary**. The author corpus (263 cases) records 18 known
 evasions, such as scripts written and then run, encoded inline code, build tools, `awk`
 `system()`, and `crontab`. In addition, `env` shows the model token, `pip download` and `git
 fetch` reach the network, and `--setting-sources project` loads the target repository's
