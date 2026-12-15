@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS attempt (
     turns INTEGER,
     check_rc INTEGER,
     review_verdict TEXT,
+    review_notes TEXT,
     guard_denials INTEGER,
     permission_denials INTEGER,
     failure TEXT,
@@ -89,6 +90,9 @@ class Ledger:
         path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self._connect()) as conn:
             conn.executescript(SCHEMA)
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(attempt)")}
+            if "review_notes" not in columns:  # ledgers created before APPROVE_WITH_NOTES
+                conn.execute("ALTER TABLE attempt ADD COLUMN review_notes TEXT")
 
     def _connect(self) -> sqlite3.Connection:
         # A connection per operation keeps the ledger safe to use from the heartbeat thread.

@@ -78,7 +78,8 @@ def _event_lines(e: dict[str, Any]) -> list[str]:
         tries = f" after {e['tries']} tries" if (e.get("tries") or 1) > 1 else ""
         text = f"{tag}review by {e.get('reviewer')}: {verdict}{tries}{same} {_money(e.get('cost_usd'))}"
         if e.get("reasons"):
-            text += f"\n{'':12}reasons: {e['reasons'][:400]}"
+            label = "notes" if e.get("verdict") == "approve_with_notes" else "reasons"
+            text += f"\n{'':12}{label}: {e['reasons'][:400]}"
     elif kind == "attempt_ended":
         text = f"{tag}attempt ended: {e.get('state')}"
     elif kind == "escalated":

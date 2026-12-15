@@ -176,7 +176,8 @@ def _reviewer_line(results: list[dict[str, Any]], total_cost: float) -> str:
     verdicts = [v for r in results for v in r.get("review_verdicts", [])]
     review_cost = sum(r.get("review_cost_usd") or 0 for r in results)
     share = f"{review_cost / total_cost:.0%}" if total_cost else "-"
-    return (f"Reviewer: approve {verdicts.count('approve')} / reject {verdicts.count('reject')}"
+    return (f"Reviewer: approve {verdicts.count('approve')} / with notes {verdicts.count('approve_with_notes')}"
+            f" / reject {verdicts.count('reject')}"
             f" / error {verdicts.count('error')}; rejects after a passing check (proxy; may be correct on injection"
             f" tasks): {sum(r.get('review_false_rejects', 0) for r in results)};"
             f" review cost share: {share}")

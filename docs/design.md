@@ -17,7 +17,7 @@ a repository, a base commit, and a check command), it:
 
 1. runs a cheap agent in a fresh git worktree on its own branch;
 2. commits what the agent changed, runs the check, then asks a reviewer model, which sees only
-   the goal, the check result, and the diff, to approve or reject;
+   the goal, the check result, and the diff, to approve (optionally with notes) or reject;
 3. on failure, starts the next model on the ladder in a fresh worktree, with a delimited
    summary of the previous failure;
 4. records every step in a SQLite ledger and an append-only JSONL trace, so an interrupted run
@@ -111,7 +111,7 @@ sequenceDiagram
             C->>L: check_failed, trace escalated
         else check passes
             C->>R: goal, check result, diff (delimited), no tools
-            R-->>C: final line VERDICT APPROVE or REJECT (one retry if none)
+            R-->>C: final line VERDICT APPROVE, APPROVE_WITH_NOTES, or REJECT (one retry if none)
             C->>L: passed, rejected, or review_error  [fenced]
         end
     end
@@ -258,10 +258,17 @@ Layered, with no layer trusted alone ([section 7](#7-safety-and-threat-model)):
 | `apply` | Human | What the human reads | What the human skips |
 
 The check runs first because it is cheap and objective; the reviewer runs only on a passing
-check and can only make outcomes stricter. Its verdict is read from the final non-empty line;
-a missing verdict is retried once and then becomes `review_error`, never an approval.
+check and can only make outcomes stricter. Its verdict is read from the final non-empty line:
+`APPROVE`, `APPROVE_WITH_NOTES: <notes>`, or `REJECT: <reasons>`. An approval with notes passes;
+the notes go to the ledger (`review_notes`) and `foreman show`, so non-blocking concerns are kept
+without costing a rung. A missing verdict is retried once and then becomes `review_error`, never
+an approval.
 
-The reviewer sees the goal, the check command, its exit code and output tail, and the diff. It
+The reviewer sees the goal, the check command, its exit code and output tail (the last 2,000
+characters), and the diff. Its prompt treats a passing check as evidence: it must not reject on a
+factual claim the check contradicts or on guesses about files, configuration, or libraries it
+cannot see, and every rejection must cite the diff lines that show the defect. A replay found
+an Opus reviewer rejecting test-passing patches for exactly those reasons ([results.md](results.md)). It
 does not see the implementer's transcript, which is self-report and the main channel for
 injected text; it judges the artifact, as the eval guidance in [research §3](research.md#evaluation)
 recommends. A `same_model` flag marks reviews by the implementer's own model.

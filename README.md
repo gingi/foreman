@@ -10,7 +10,8 @@ Each attempt:
 2. runs the agent (for Claude Code, with a guard hook that blocks dangerous tool calls);
 3. commits whatever the agent changed;
 4. runs the task's check command, then a reviewer agent that sees only the goal, the
-   check result, and the diff.
+   check command and its output, and the diff. The reviewer approves, approves with notes
+   (non-blocking concerns, shown by `foreman show`), or rejects, citing the diff lines at fault.
 
 If the check fails or the reviewer rejects, the next agent on the ladder gets a fresh
 worktree plus a short summary of the failure. A review whose last line is not a verdict

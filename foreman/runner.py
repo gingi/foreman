@@ -369,7 +369,8 @@ class Executor:
     def _review_step(self, n: int, agent_name: str, commit_sha: str, check_rc: int, check_tail: str,
                      prior_cost: float | None) -> tuple[str, str]:
         """Review the diff ``base_sha..commit_sha``, retrying once without a verdict. Returns the attempt's
-        final state: passed, rejected, or review_error (the run then stops as interrupted)."""
+        final state: passed (approved, with or without notes), rejected, or review_error (the run then
+        stops as interrupted)."""
         config = self.config
         reviewer_name = config["ladder"].get("review")
         if not reviewer_name:
@@ -389,13 +390,14 @@ class Executor:
                 review_cost = (review_cost or 0) + review.cost_usd
             review_wall += review.wall_s
         cost = None if prior_cost is None and review_cost is None else (prior_cost or 0) + (review_cost or 0)
-        self._set_attempt(n, review_verdict=verdict, cost_usd=cost)
+        notes = reasons if verdict == "approve_with_notes" else None
+        self._set_attempt(n, review_verdict=verdict, review_notes=notes, cost_usd=cost)
         self._trace(n, "review_finished", reviewer=reviewer_name, verdict=verdict, reasons=reasons, tries=tries,
                     same_model=_model(reviewer) == _model(config["agents"][agent_name]), cost_usd=review_cost,
                     wall_s=round(review_wall, 2))
         if verdict == "error":
             return self._finish(n, "review_error", f"The review could not be completed ({reasons}); the change was not judged.")
-        if verdict != "approve":
+        if verdict not in agents.APPROVALS:
             return self._finish(n, "rejected", f"The reviewer rejected the change: {reasons}")
         return self._finish(n, "passed", "")
 

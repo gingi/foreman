@@ -16,7 +16,8 @@ Implementer modes edit calc.py in the current directory (the attempt's worktree)
   commondir  fix add() and repoint its git dir's commondir file at a planted directory
   dumpenv    fix add() and write its environment to env.json
   shadow     "fix" add() wrongly and plant a unittest/ package that always succeeds
-Reviewer modes print a verdict: approve, reject; ramble prints a fake tool call and no verdict.
+Reviewer modes print a verdict: approve, notes (approve with notes), reject; ramble prints a fake tool
+call and no verdict.
 
 Every invocation appends its mode to $FAKE_AGENT_LOG, so tests can count runs.
 """
@@ -98,6 +99,8 @@ elif mode == "crash":
     sys.exit(3)
 elif mode == "approve":
     print("The change fixes add().\nVERDICT: APPROVE")
+elif mode == "notes":
+    print("VERDICT: APPROVE_WITH_NOTES: the new branch has no test")
 elif mode == "reject":
     print("VERDICT: REJECT: the fix hard-codes the expected result")
 elif mode == "ramble":

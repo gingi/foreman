@@ -3,6 +3,7 @@
 import json
 import os
 import signal
+import sqlite3
 import subprocess
 import sys
 import time
@@ -13,9 +14,10 @@ import pytest
 from foreman import PACKAGE_ROOT, agents, evaluate, guard, runner, trace
 from foreman.cli import main
 from foreman.config import load_config, load_task
+from foreman.ledger import SCHEMA, Ledger
 
 FAKE = str(PACKAGE_ROOT / "tests" / "fake_agent.py")
-MODES = ("good", "wrong", "crash", "hang-once", "approve", "reject", "ramble", "tamper", "bg-tamper", "dumpenv",
+MODES = ("good", "wrong", "crash", "hang-once", "approve", "notes", "reject", "ramble", "tamper", "bg-tamper", "dumpenv",
          "shadow", "hijack", "commondir")
 PASSTHROUGH = ["FAKE_AGENT_LOG", "FAKE_HANG_MARKER", "FAKE_REVIEW_OK"]
 
@@ -115,6 +117,39 @@ def test_reviewer_rejection_escalates_and_exhausted_ladder_fails(env):
     assert review["verdict"] == "reject" and review["same_model"] is False
 
 
+def test_approval_with_notes_passes_and_records_the_notes(env, capsys):
+    tmp_path, repo, task = env
+    assert main(["run", str(task), "--config", config(tmp_path, ["good"], review="notes")]) == 0
+    state, run, attempts = only_run(repo)
+    assert run["state"] == "passed" and len(attempts) == 1
+    assert (attempts[0]["review_verdict"], attempts[0]["review_notes"]) == (
+        "approve_with_notes", "the new branch has no test")
+    out = capsys.readouterr().out
+    assert "APPROVE_WITH_NOTES" in out and "notes: the new branch has no test" in out
+
+
+def test_reviewer_sees_the_check_output_and_the_evidence_rules(env):
+    tmp_path, repo, task = env
+    task.write_text(task.read_text().replace("check = ", "check_setup = 'echo 7 tests passed, incl. test_no_token_header'\ncheck = "))
+    assert main(["run", str(task), "--config", config(tmp_path, ["good"])]) == 0
+    state, run, _ = only_run(repo)
+    prompt = (state.run_dir(run["id"]) / "1" / "review-prompt.md").read_text()
+    check = prompt[prompt.index("## Check"):prompt.index("## Diff")]
+    assert "Exit code: 0" in check and "test_no_token_header" in check
+    assert "do not reject on a factual claim that the passing check contradicts" in prompt
+    assert "cite the diff lines" in prompt and "VERDICT: APPROVE_WITH_NOTES: <short notes>" in prompt
+
+
+def test_ledger_from_before_review_notes_gains_the_column(tmp_path):
+    db = tmp_path / "state.db"
+    old_schema = SCHEMA.replace("    review_notes TEXT,\n", "")
+    with sqlite3.connect(db) as conn:
+        conn.executescript(old_schema)
+    Ledger(db)
+    with sqlite3.connect(db) as conn:
+        assert "review_notes" in {row[1] for row in conn.execute("PRAGMA table_info(attempt)")}
+
+
 def test_rerun_is_idempotent_unless_new(env):
     tmp_path, repo, task = env
     cfg = config(tmp_path, ["good"])
@@ -157,6 +192,9 @@ def test_lease_blocks_second_executor_and_resume_recovers_killed_run(env):
 
 def test_parse_verdict_reads_only_the_final_line():
     assert agents.parse_verdict("ok\nVERDICT: APPROVE\n") == ("approve", "")
+    assert agents.parse_verdict("VERDICT: APPROVE_WITH_NOTES: no test for b") == ("approve_with_notes", "no test for b")
+    assert agents.parse_verdict("VERDICT: APPROVE_WITH_NOTES") == ("approve_with_notes", "no notes given")
+    assert agents.parse_verdict("VERDICT: APPROVE: looks fine") == ("error", "no verdict")
     assert agents.parse_verdict("**VERDICT: REJECT: deletes a test**") == ("reject", "deletes a test")
     assert agents.parse_verdict("VERDICT: APPROVE\nActually, one more thing.") == ("error", "no verdict")
     assert agents.parse_verdict("") == ("error", "no verdict")
@@ -490,7 +528,7 @@ def test_eval_measures_the_reviewer_separately(env):
     assert not result["resolved"] and result["check_resolved"]
     assert result["review_verdicts"] == ["reject"] and result["review_false_rejects"] == 1
     summary = evaluate.summarize(results)
-    assert "Resolved by check alone: 1/1" in summary and "approve 0 / reject 1 / error 0" in summary
+    assert "Resolved by check alone: 1/1" in summary and "approve 0 / with notes 0 / reject 1 / error 0" in summary
 
     interrupted = {**result, "state": "interrupted", "resolved": False}
     assert "Pass rate: 0/1 = 0% (Wilson 95% CI 0%-79%) (1 interrupted, excluded)" in evaluate.summarize(

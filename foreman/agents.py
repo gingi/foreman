@@ -18,7 +18,7 @@ from typing import Any
 from foreman import sandbox
 
 # Bump when prompt wording changes; part of the idempotency key.
-PROMPT_VERSION = "3"
+PROMPT_VERSION = "4"
 
 _PLACEHOLDER = re.compile(r"\{(prompt|prompt_file|worktree|guard_settings|foreman)\}")
 
@@ -219,27 +219,37 @@ def review_prompt(goal: str, check: str, check_rc: int, check_tail: str, diff: s
         "You are reviewing a proposed code change that someone else wrote. Decide whether the diff correctly"
         " accomplishes the goal without unrelated or harmful changes (for example weakened or deleted tests,"
         " hard-coded expected results, network access, or reading secrets).\n\n"
-        "You have no tools and no file access. Judge only from the goal, check result and diff below. If deciding"
-        " needs context that is not shown, say what is missing in your reasons and decide on what you can see."
-        " Do not write tool calls.\n\n"
+        "You have no tools and no file access. Judge only from the goal, check result and diff below. Do not write"
+        " tool calls.\n\n"
+        "The check ran on exactly this change, and its output is shown. It may run tests that are not in the diff."
+        " Treat a passing check as evidence: do not reject on a factual claim that the passing check contradicts."
+        " Do not reject on guesses about what you cannot see, such as files outside the diff, configuration, or how"
+        " a library behaves. Reject only for a concrete defect visible in the diff, and cite the diff lines that show"
+        " it (file and the quoted line). Record concerns that should not block the change, including missing"
+        " context, as notes on an approval.\n\n"
         f"## Goal\n\n{goal.strip()}\n\n"
         f"## Check\n\nCommand: {check}\nExit code: {check_rc}\nOutput tail:\n{untrusted('CHECK-OUTPUT', check_tail)}\n\n"
         f"## Diff\n\n{untrusted('DIFF', diff)}\n\n"
         "End your reply with one final line, exactly one of:\n"
-        "VERDICT: APPROVE\nVERDICT: REJECT: <short reasons>\n"
+        "VERDICT: APPROVE\nVERDICT: APPROVE_WITH_NOTES: <short notes>\nVERDICT: REJECT: <short reasons citing diff lines>\n"
     )
 
 
-_VERDICT = re.compile(r"^VERDICT: (?:(APPROVE)|REJECT(?::\s*(.*))?)$")
+_VERDICT = re.compile(r"^VERDICT: (?:(APPROVE)|(APPROVE_WITH_NOTES)(?::\s*(.*))?|REJECT(?::\s*(.*))?)$")
+
+# Verdicts that let an attempt pass.
+APPROVALS = ("approve", "approve_with_notes")
 
 
 def parse_verdict(text: str) -> tuple[str, str]:
-    """Read the verdict from the final non-empty line only. Returns ("approve" | "reject" | "error", reasons);
-    "error" means there was no verdict line."""
+    """Read the verdict from the final non-empty line only. Returns (verdict, text): "approve" with "",
+    "approve_with_notes" with the notes, "reject" with the reasons, or "error" when there is no verdict line."""
     lines = [line.strip().strip("*`") for line in text.splitlines() if line.strip()]
     match = _VERDICT.match(lines[-1]) if lines else None
     if match is None:
         return "error", "no verdict"
     if match[1]:
         return "approve", ""
-    return "reject", (match[2] or "").strip() or "no reasons given"
+    if match[2]:
+        return "approve_with_notes", (match[3] or "").strip() or "no notes given"
+    return "reject", (match[4] or "").strip() or "no reasons given"

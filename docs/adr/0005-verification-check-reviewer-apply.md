@@ -4,7 +4,9 @@ Date: 2026-12-13
 
 ## Status
 
-Accepted. Amended 2026-12-13: reviewer failures pause the run instead of rejecting.
+Accepted. Amended 2026-12-13: reviewer failures pause the run instead of rejecting. Amended
+2026-12-15: the reviewer may approve with notes, and a rejection must cite the diff and must not
+contradict the passing check.
 
 ## Context
 
@@ -24,7 +26,11 @@ Three gates, in order:
    6,000-token output cap, and a fresh temporary directory outside the repository. It sees the
    goal, the check command, exit code and output tail, and `diff base..commit`, with check output
    and diff wrapped in randomly tagged untrusted-data blocks. It does not see the implementer's
-   transcript. Only the final non-empty line is parsed. `REJECT` fails the attempt. No verdict is
+   transcript. It is told to treat the passing check as evidence, not to reject on a factual claim
+   the check contradicts or on guesses about what it cannot see, and to cite the diff lines for
+   any rejection. Only the final non-empty line is parsed. `APPROVE` and
+   `APPROVE_WITH_NOTES: <notes>` pass (notes are kept in the ledger and shown by `foreman show`);
+   `REJECT: <reasons>` fails the attempt. No verdict is
    retried once, then becomes `review_error`: the run pauses as `interrupted`, and `resume`
    re-reviews the same commit. A `same_model` flag is traced.
 3. **Human apply.** A passed run leaves its branch; `foreman apply` merges the verified commit
@@ -46,6 +52,9 @@ Three gates, in order:
   81–87% of total cost with cheap implementers ([results](../results.md)). On strongly checked
   tasks it added cost without changing an outcome. Its value on weakly checked tasks is
   unmeasured. Conditional review, or a cheaper reviewer, is the open option.
+- In a replay of a private project, the Opus reviewer rejected three patches that passed held-out
+  tests: once over a file it could not see, and twice with a claim a passing test contradicted.
+  Those rejections turned resolved runs into failures, which led to the 2026-12-15 amendment.
 - The goal is trusted and not delimited; goals that quote untrusted text weaken that.
 
 ## Alternatives considered
